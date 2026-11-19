@@ -71,18 +71,88 @@ goes back to the model with the reason, up to three times.
 
 ## Install
 
-Python 3.10 or newer. No torch, no database, no Node.
+Python 3.10 or newer and about 100 MB of disk. No torch, no database, no Node.
+
+### Windows
+
+The PC beside an HPLC usually is one, so this is the path to expect. You need two things
+first:
+
+- **Python** from [python.org](https://www.python.org/downloads/windows/). In the installer,
+  tick **Add python.exe to PATH**.
+- **Git for Windows** from [git-scm.com](https://git-scm.com/download/win). The repository
+  is private, so the first `git clone` opens a browser window to sign in to GitHub.
+  Without Git, sign in on github.com, use **Code → Download ZIP** and unpack it instead.
+
+Then, in **PowerShell**:
+
+```powershell
+git clone https://github.com/amyth-create/gradient-bench-llm.git
+cd gradient-bench-llm
+py -3 -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+copy .env.example .env
+notepad .env
+```
+
+The last line opens the settings file. Fill in the endpoint, the deployment name and the
+key as described under [The model](#the-model), save, and close Notepad. Then check the
+install and start the app:
+
+```powershell
+python -m gradient_llm.scripts.check_llm
+python -m pytest gradient_llm/tests -q
+python -m gradient_llm.api.app
+```
+
+The first prints a last line starting with `OK`, the second ends in `32 passed`. The third
+prints the address to open in a browser on the same PC, **http://127.0.0.1:5052**, and
+keeps running; stop it with Ctrl+C.
+
+On later days, three lines start it again:
+
+```powershell
+cd gradient-bench-llm
+.venv\Scripts\Activate.ps1
+python -m gradient_llm.api.app
+```
+
+If something does not work:
+
+| what you see | what to do |
+|---|---|
+| `py` is not recognised | Use `python -m venv .venv` instead. This is usually a Microsoft Store install of Python rather than one from python.org. |
+| `Activate.ps1 cannot be loaded because running scripts is disabled` | That is the execution policy, not the install. `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned` clears it for the current window only and needs no administrator. |
+| You are in `cmd.exe`, not PowerShell | The activation line is `.venv\Scripts\activate.bat`. Everything else is the same. |
+| The page says **model not set up** | `.env` is missing or a value in it is empty. It must be called exactly `.env` and sit in the `gradient-bench-llm` folder; if it was saved as `.env.txt`, rename it. |
+| `check_llm` says the key was refused, or the deployment was not found | The message names the variable to look at. The endpoint normally ends in `/openai/v1`, and the deployment is the name shown in the Azure portal, not the model's name. |
+| `check_llm` cannot reach the deployment | The lab network may send web traffic through a proxy. Ask IT for the address and run `$env:HTTPS_PROXY="http://<proxy>:<port>"` in the same window before starting the app. |
+| The browser refuses the page after you chose another port | Chrome and Edge block a few ports outright, 5060 and 5061 among them. Use the default 5052 or another port such as 8000. |
+
+**Keep `runs.csv` closed in Excel while you record.** Windows will not let a file be
+replaced while another program holds it open. The run is still recorded (the record is
+`runs.json`), but `runs.csv` stays one run behind until it has been closed and the next
+run is recorded. Open it whenever you like; close it before you press Record.
+
+### macOS / Linux
 
 ```bash
+git clone https://github.com/amyth-create/gradient-bench-llm.git
+cd gradient-bench-llm
 python3 -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
+source .venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env               # then fill it in
 ```
+
+Once the environment is active, every command below is the same on every platform.
 
 ### The model
 
-One Azure OpenAI deployment, named in `.env` in this folder. The file is there with the
-four variables empty; fill it in:
+One Azure OpenAI deployment, named in `.env` in this folder. The file is not in the
+repository (it holds a key); the install steps above make it by copying `.env.example`.
+Fill in:
 
 ```
 AZURE_ENDPOINT=https://<resource>.openai.azure.com/openai/v1
@@ -210,14 +280,14 @@ gradient_llm/
   jobs.py            background threads the page polls
   api/app.py         Flask routes, a thin translation over loop and store
   scripts/check_llm.py
-  tests/test_core.py 31 tests, all offline
+  tests/test_core.py 32 tests, all offline
 frontend/            React source (Vite); the design system is Gradient Bench's
 ```
 
 ## Tests
 
 ```bash
-python -m pytest gradient_llm/tests -q                 # 31 passed
+python -m pytest gradient_llm/tests -q                 # 32 passed
 ```
 
 No test calls a deployment. A scripted stand-in sits behind the one seam the loop calls

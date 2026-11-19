@@ -256,7 +256,13 @@ class Campaign:
         return out
 
     # ── the flat record ─────────────────────────────────────────────────
-    def write_csv(self) -> None:
+    def write_csv(self) -> bool:
+        """Rewrite runs.csv from the record. False when the file could not be replaced.
+
+        The CSV is a mirror of runs.json, never the record. On Windows a file that
+        is open in Excel cannot be replaced, and that must not fail a recording
+        whose run is already written: the mirror catches up on the next write.
+        """
         best = self.best()
         cols = ["run", "source", "method", "start_b", "end_b", "duration_min", "temperature_c", "gradient",
                 "n_peaks", "first_peak_min", "last_peak_min", "n_unresolved", "verdict", "verdict_by",
@@ -279,8 +285,13 @@ class Campaign:
                 "is_best": "yes" if r["run"] == best else "",
             })
         tmp = self.csv_path.with_suffix(".csv.tmp")
-        tmp.write_text(buf.getvalue(), encoding="utf-8-sig")       # the BOM is for Excel
-        os.replace(tmp, self.csv_path)
+        try:
+            tmp.write_text(buf.getvalue(), encoding="utf-8-sig")   # the BOM is for Excel
+            os.replace(tmp, self.csv_path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            return False
+        return True
 
     # ── what the page shows everywhere ──────────────────────────────────
     def summary(self) -> dict[str, Any]:

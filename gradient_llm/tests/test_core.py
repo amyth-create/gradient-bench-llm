@@ -315,6 +315,28 @@ def test_budget_blocks_proposing_but_never_recording(campaign, tmp_path):
     assert L.next_step(c).action == "propose" and c.budget()["limit"] == 6
 
 
+def test_a_locked_csv_does_not_fail_or_repeat_a_recording(campaign, tmp_path, monkeypatch):
+    """Windows refuses to replace runs.csv while Excel holds it open. The run is in runs.json; the mirror catches up."""
+    import os
+    c = campaign
+    real = os.replace
+
+    def locked(src, dst, *a, **k):
+        if str(dst).endswith("runs.csv"):
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst, *a, **k)
+
+    L.manual(c, proposal(5, 95, 20)); upload(c, tmp_path); L.skip_read(c)
+    monkeypatch.setattr(os, "replace", locked)
+    r = L.record(c)
+    assert r["run"] == 1 and len(c.runs()) == 1 and c.pending() is None and c.best() == 1
+    assert len(c.csv_path.read_text(encoding="utf-8-sig").splitlines()) == 1          # header only: one run behind
+    assert not c.csv_path.with_suffix(".csv.tmp").exists()
+    monkeypatch.setattr(os, "replace", real)                                          # Excel closed
+    L.manual(c, proposal(10, 60, 20)); upload(c, tmp_path); L.skip_read(c); L.record(c, verdict="worse")
+    assert len(c.csv_path.read_text(encoding="utf-8-sig").splitlines()) == 3 and len(c.runs()) == 2
+
+
 def test_discard_moves_the_trace_aside(campaign, tmp_path):
     c = campaign
     L.manual(c, proposal(5, 95, 20)); upload(c, tmp_path)
@@ -345,7 +367,7 @@ def test_material_facts_need_a_reason_once_runs_exist(campaign, tmp_path):
 
 
 def test_the_campaign_keeps_its_own_prompt(campaign):
-    assert campaign.system_prompt() == C.PROMPT_SOURCE.read_text()
+    assert campaign.system_prompt() == C.PROMPT_SOURCE.read_text(encoding="utf-8")
     campaign.prompt_path.write_text("a prompt edited for this campaign")
     ask = Scripted([proposal(5, 95, 20)])
     L.suggest(campaign, ask)
