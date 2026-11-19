@@ -1,0 +1,224 @@
+# Gradient LLM
+
+**Closed-loop HPLC gradient method development, driven by a language model.** The app
+proposes a gradient method, you run it on the instrument and upload the detector export,
+and the model reads the export itself, says what it sees, and proposes the next method.
+
+It is the sibling of [Gradient Bench](https://github.com/amyth-create/gradient-bench), with
+the optimiser swapped out. Gradient Bench picks peaks, scores them with a CRF and fits a
+Gaussian process to the scores. Gradient LLM has **no peak picker and no CRF**: the export
+goes to the model as the data system wrote it, and the model is told that it is developing
+an LC method and that the objective is to maximise separation.
+
+![The Run tab](docs/screenshots/01-run.png)
+
+*(Screenshots are from the offline demo, which is why the banner says a stand-in is
+answering.)*
+
+---
+
+## The loop
+
+Every cycle is the same four moves.
+
+1. **Get the method.** The model proposes a gradient timetable and a column temperature
+   inside the limits you set, with its reason and what it expects to see. You can also
+   enter a method of your own: a scouting gradient you already ran, one from the literature.
+2. **Run it** on the instrument, unchanged.
+3. **Upload the trace**, the ASCII export of the data system. It is copied into the
+   campaign folder untouched and sent to the model in full, together with the export of
+   the best run so far. The model reports the peaks it sees, the regions it cannot
+   resolve, and whether the new run is the better separation.
+4. **Check the reading and record.** The model's apexes are drawn on the chromatogram and
+   its unresolved regions are shaded, next to the best run's trace. You confirm the verdict
+   or overrule it, add a note if something needs saying, and record.
+
+What is recorded is your decision. The best run is the one the model is shown in full and
+builds on, so a wrong verdict left standing would steer the rest of the campaign.
+
+## How the model is asked
+
+Two questions, each a single request built from the campaign folder and nothing else:
+
+| request | what it carries | what comes back |
+|---|---|---|
+| **read** | the campaign facts, the log of every run, the export of the best run, the export of the new run | summary, peak apexes with a state each (resolved / partly / fused), unresolved regions, and a verdict against the best run: better, worse or tie |
+| **propose** | the campaign facts, the limits, the log of every run, the exports of the best run and of the latest run | gradient nodes, temperature, rationale, expectation |
+
+- **Exports go in whole.** A file under the per-trace allowance (150 000 tokens by default)
+  is sent exactly as written. A longer one is thinned by averaging neighbouring samples
+  until it fits, under a first line that tells the model so. A numeric export runs at about
+  1.6 characters per token; a 28 min run at 1 Hz is about 30 000 tokens.
+- **Older runs are carried as the model's own reading of them** plus your notes, because
+  forty verbatim exports do not fit in one request and would be paid for again every turn.
+  At most two exports travel in a request.
+- **There is no chat history.** Every request is rebuilt from the files in the campaign
+  folder, so a campaign can be closed, copied to another machine and continued, and the
+  Conversation tab shows everything the model was told.
+- **Answers are structured.** Each request asks for a JSON object under a strict schema, so
+  a reply is the shape the loop expects or an error, never prose to scrape.
+- **The objective is stated in words**, in `gradient_llm/prompts/system.txt`: more
+  components as their own peaks first, then deeper valleys, fewer unresolved regions,
+  sharper peaks, and only then a shorter run. A campaign copies that file into its own
+  folder when it is created and keeps using its copy.
+
+A proposal outside the limits, or equal to a method already run, is never shown to you. It
+goes back to the model with the reason, up to three times.
+
+![The Conversation tab](docs/screenshots/02-conversation.png)
+
+---
+
+## Install
+
+Python 3.10 or newer. No torch, no database, no Node.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+### The model
+
+One Azure OpenAI deployment, named in `.env` in this folder. The file is there with the
+four variables empty; fill it in:
+
+```
+AZURE_ENDPOINT=https://<resource>.openai.azure.com/openai/v1
+AZURE_DEPLOYMENT=<deployment name>
+AZURE_API_KEY=<key>
+AZURE_API_VERSION=            # classic endpoint only
+```
+
+`.env` is in `.gitignore`. The key stays in that file: it is not written to a campaign
+folder and not sent to the page. To keep the file elsewhere, point `GRADIENT_LLM_ENV_FILE`
+at it. Check it with:
+
+```bash
+python -m gradient_llm.scripts.check_llm
+```
+
+or with **Check connection** on the Setup tab. The file is read on every request, so
+filling it in needs no restart. Without a key the app still opens campaigns, takes your
+own methods and traces, and records your verdicts; only the model's two steps wait.
+
+### Run it
+
+```bash
+python -m gradient_llm.api.app                         # http://127.0.0.1:5052
+python -m gradient_llm.api.app --port 8000
+python -m gradient_llm.api.app --open /path/to/a/campaign
+python -m gradient_llm.api.app --demo                  # no key, no tokens: see below
+```
+
+`--demo` puts a stand-in behind the model's two steps so the screens can be clicked
+through offline. It is not a model: proposals are a fixed walk through the limits and
+readings are a count of local maxima. The page says so on every screen while it is on.
+
+The frontend is pre-built into `gradient_llm/api/static/`. To change the interface:
+
+```bash
+cd frontend && npm install && npm run build            # builds into ../gradient_llm/api/static
+npm run dev                                            # dev server, proxies /api to :5052
+```
+
+---
+
+## Your first campaign
+
+Press **New campaign**. The wizard asks for:
+
+- **The folder** the campaign is created in.
+- **What the campaign is**: sample, column, mobile phases, flow rate, detector, instrument,
+  and whatever you run around the gradient (injection, wash, re-equilibration). The model
+  has never seen your bench, and this text is all it knows about the chemistry. It is sent
+  word for word with every request.
+- **What you know and what you want**, in your own words: how many components you expect,
+  which peak is the solvent front, the pressure limit, the region you care about. The
+  model is told to trust this over its own guesses. You can keep adding to it on the Setup
+  tab, and each run takes a note of its own.
+- **The limits on the method**, fixed for the life of the campaign:
+
+  | limit | default | |
+  |---|---|---|
+  | starting %B | 2 – 40 | |
+  | final %B | 10 – 100 | %B may hold or rise along the gradient, never fall |
+  | gradient length | 10 – 30 min | the time of the last node |
+  | column temperature | 25 – 60 °C | set both ends equal for a fixed oven |
+  | segments | up to 3 | 1 is a plain ramp; more allows holds, steps and bent gradients |
+
+  Values are keyed in steps of 1 %B, 0.5 min and 1 °C.
+- **The plan**: the run budget (25 methods by default), the tokens-per-trace allowance, and
+  the reasoning effort if your deployment needs it stated.
+
+The model is told how many runs are left and plans around it. The budget can be extended
+later, and the campaign finished or reopened, each with a reason that goes on the record.
+
+## A campaign is a folder
+
+```
+<wherever you chose>/<campaign-name>/
+    campaign.json        facts, limits, settings, budget, the best run, every event
+    system_prompt.txt    the instructions this campaign's requests start with
+    runs.json            the record: method, rationale, reading, verdict, notes
+    runs.csv             the same record, flat, rewritten on every run (opens in Excel)
+    state.json           the run in flight, so closing the laptop loses nothing
+    traces/run01.txt     every uploaded export, byte for byte
+    transcript.jsonl     every request and answer, with tokens and seconds
+```
+
+All plain text. Writes go through a temporary file and a rename. A discarded run's export
+is moved to `traces/discarded/`, not deleted: it was bench time.
+
+## What it costs
+
+Measured on one deployment with two real exports (1 665 and 3 231 lines): proposing
+took 6 to 8 s, reading a single trace 27 s and 30 000 input tokens, reading a pair 19 s and
+86 000 input tokens. A run costs one read and one propose, so a 25-run campaign of such
+traces is in the region of 3 to 4 million input tokens. The token count and model time are
+in the header and on the Conversation tab as the campaign goes.
+
+## What is not here
+
+Things Gradient Bench does that this app does not, deliberately or not yet:
+
+- **No instrument check or drift chart.** Gradient Bench re-runs one fixed method and
+  charts its CRF. Without a score there is nothing to chart, so nothing here tells
+  instrument drift from chemistry. Re-run a known method yourself if the column is ageing.
+- **No replicates and no noise estimate.** One injection per method.
+- **No numeric objective.** The verdict is a comparison of two traces, by the model, that
+  you confirm. The peak counts on the Results tab are the model's reading, not a
+  measurement.
+- **The model is not always right about a trace.** On clean mixtures its reading matches a
+  peak table; on a sample with many fused peaks it miscounts and misjudges close pairs more
+  often. That is why step 4 exists.
+
+## What is in here
+
+```
+gradient_llm/
+  core/
+    method.py        what a method is, the limits, the one feasibility gate
+    trace.py         read any ASCII export, thin it when too long, thin it for drawing
+    prompts.py       the two requests and their JSON schemas
+    llm.py           .env settings, the client, one structured call
+    demo.py          the offline stand-in behind --demo
+  prompts/system.txt the instructions: the objective, how to read an export, how to work
+  store/campaign.py  a campaign is a folder
+  loop.py            THE ENGINE: propose / upload / read / record, and every rule
+  jobs.py            background threads the page polls
+  api/app.py         Flask routes, a thin translation over loop and store
+  scripts/check_llm.py
+  tests/test_core.py 31 tests, all offline
+frontend/            React source (Vite); the design system is Gradient Bench's
+```
+
+## Tests
+
+```bash
+python -m pytest gradient_llm/tests -q                 # 31 passed
+```
+
+No test calls a deployment. A scripted stand-in sits behind the one seam the loop calls
+through, and the chromatograms are synthetic.

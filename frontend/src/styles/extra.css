@@ -1,0 +1,51 @@
+/* Additions to the Precision Instrument sheet for Gradient LLM. Every colour
+   still resolves through a token in tokens.css. */
+
+.banner.mt3{margin-top:12px;margin-bottom:0}
+
+/* the gradient profile beside the gradient table */
+.gplot{display:block;width:100%;height:auto;max-height:190px}
+
+/* what the model said it saw */
+.reading{margin-top:12px;padding:14px 16px;border:1px solid var(--rule-soft);border-radius:var(--r-lg);background:var(--surface-2)}
+.reading .counts{flex-wrap:wrap;row-gap:4px}
+.reading p{max-width:86ch}
+ul.plain{list-style:none;padding:0;margin:10px 0 0;font-size:13.5px;line-height:20px}
+ul.plain li{margin:0 0 4px;max-width:86ch}
+ul.plain li b{margin-right:8px;color:var(--humpfill)}
+ul.errlist{margin:10px 0 0;padding-left:18px;color:var(--halt);font-size:13px;line-height:19px}
+ul.errlist li{margin-bottom:2px}
+
+/* the drop zone once a file is in: small, still a target */
+.drop.small{padding:10px 14px;display:flex;align-items:center;justify-content:center;gap:10px}
+.drop.small .big{font-size:13.5px;font-weight:500;color:var(--ink-soft)}
+
+/* tables whose rows open something */
+table.clickable tbody tr{cursor:pointer}
+table.clickable tbody tr.picked td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+table.clickable tbody tr:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+td.wrap{white-space:normal;min-width:180px;max-width:340px;font-family:var(--f-ui);font-size:13px;letter-spacing:0;font-weight:400}
+
+/* the transcript */
+.pre{font-family:var(--f-mono);font-size:11.5px;font-weight:500;line-height:17px;white-space:pre-wrap;word-break:break-word;
+  background:var(--surface-2);border:1px solid var(--rule-soft);border-radius:var(--r-md);padding:12px 14px;margin:6px 0 0;
+  max-height:420px;overflow:auto;color:var(--ink)}
+.pre.tall{max-height:640px}
+details.call{border-top:1px solid var(--rule-soft);padding:10px 0}
+details.call:first-of-type{border-top:0}
+details.call > summary{cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;list-style:none}
+details.call > summary::-webkit-details-marker{display:none}
+details.call > summary::before{content:'';width:7px;height:7px;border-right:1.5px solid var(--ink-faint);border-bottom:1.5px solid var(--ink-faint);
+  transform:rotate(-45deg);margin-right:4px;flex:none;transition:transform 160ms var(--ease-out)}
+details.call[open] > summary::before{transform:rotate(45deg)}
+details.call > summary > .row{flex:1}
+details.call[open] > summary{margin-bottom:10px}
+details.call .err{margin:0 0 8px}
+
+.histline{padding:6px 0;border-bottom:1px solid var(--rule-soft)}
+.field label,.ctrl label{font-size:13px;font-weight:600;margin-bottom:6px;display:block}
+.ctrl label{margin-bottom:0}
+textarea{width:100%;resize:vertical;line-height:1.5}
+.field input:not([type=number]):not([type=range]),.field select{width:100%}
+h4.mt6{margin-top:24px}
+.small svg.icon{vertical-align:-3px;color:var(--pass)}

@@ -1,0 +1,17 @@
+# secrets
+.env
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# frontend
+frontend/node_modules/
+
+# campaigns created while trying the app
+campaigns/
+
+.DS_Store
+*.tmp

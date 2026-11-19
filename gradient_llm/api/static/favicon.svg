@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Gradient LLM">
+  <!-- Literal hex, not tokens: a favicon is loaded as an image, where the app's custom properties do not exist. -->
+  <rect x="2" y="2" width="124" height="124" rx="26" fill="#EEFDF3" stroke="#BEC9C4" stroke-width="2.5"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M22 92C34 92 37 90 41 70C44 54 46 46 49 46C52 46 54 54 57 70C60 88 63 92 68 92C73 92 75 84 78 64C80 50 82 42 85 42C88 42 90 50 92 64C95 86 98 92 108 92"
+          stroke="#111E18" stroke-opacity="0.78" stroke-width="6"/>
+    <path d="M24 34L104 20" stroke="#B4531F" stroke-width="5"/>
+  </g>
+</svg>

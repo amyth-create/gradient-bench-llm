@@ -1,0 +1,7 @@
+# The whole install. No torch, no database, no account.
+numpy>=1.24
+flask>=2.2
+openai>=1.40          # the Azure OpenAI client; only needed to call the model
+python-dotenv>=1.0    # reads .env
+
+pytest>=7.0
