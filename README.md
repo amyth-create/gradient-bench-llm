@@ -1,4 +1,4 @@
-# Gradient LLM
+# Gradient Bench LLM
 
 **Closed-loop HPLC gradient method development, driven by a language model.** The app
 proposes a gradient method, you run it on the instrument and upload the detector export,
@@ -6,7 +6,7 @@ and the model reads the export itself, says what it sees, and proposes the next 
 
 It is the sibling of [Gradient Bench](https://github.com/amyth-create/gradient-bench), with
 the optimiser swapped out. Gradient Bench picks peaks, scores them with a CRF and fits a
-Gaussian process to the scores. Gradient LLM has **no peak picker and no CRF**: the export
+Gaussian process to the scores. Gradient Bench LLM has **no peak picker and no CRF**: the export
 goes to the model as the data system wrote it, and the model is told that it is developing
 an LC method and that the objective is to maximise separation.
 
