@@ -24,7 +24,8 @@ Every cycle is the same four moves.
 1. **Get the method.** The model proposes a gradient timetable and a column temperature
    inside the limits you set, with its reason and what it expects to see. You can also
    enter a method of your own: a scouting gradient you already ran, one from the literature.
-2. **Run it** on the instrument, unchanged.
+2. **Run it** on the instrument, unchanged. By hand, or through the
+   [WinGPC bridge](#running-it-on-wingpc-with-the-bridge), which does steps 2 and 3 for you.
 3. **Upload the trace**, the ASCII export of the data system. It is copied into the
    campaign folder untouched and sent to the model in full, together with the export of
    the best run so far. The model reports the peaks it sees, the regions it cannot
@@ -35,6 +36,37 @@ Every cycle is the same four moves.
 
 What is recorded is your decision. The best run is the one the model is shown in full and
 builds on, so a wrong verdict left standing would steer the rest of the campaign.
+
+## Running it on WinGPC with the bridge
+
+Steps 2 and 3 can be automated on a PC that runs PSS/Agilent **WinGPC UniChrom**
+with ChromPilot instrument control. The
+[unichrom-control-layer](https://github.com/amyth-create/unichrom-control-layer)
+repository has a bridge that talks to this app's API exactly as the page does:
+
+1. it polls `/api/state` for a method in flight that has no trace yet;
+2. it puts the gradient and the column temperature into the WinGPC instrument
+   method (by printing the table for the operator to key in, by rendering a
+   method file from a template, or through a UI recipe), starts the sequence
+   and waits for the acquisition to end;
+3. it exports the raw data as ASCII from WinGPC and uploads it to `/api/upload`,
+   so the export lands in `traces/runNN.txt` byte for byte, then optionally
+   calls `/api/read`.
+
+Step 4, checking the reading and recording, stays on this page: that is your
+decision. Nothing in this repository changes for the bridge; it needs only the
+app running and a campaign open. On the WinGPC PC:
+
+```bash
+pip install git+https://github.com/amyth-create/unichrom-control-layer
+wingpc-agent bridge --gbl http://127.0.0.1:5052 --once
+```
+
+`--dry-run` shows the method the bridge would run and changes nothing;
+without `--once` it keeps polling and runs every method the model proposes.
+Starting an injection always asks the operator unless `--yes` is given. The
+bridge's own documentation is in that repository under
+`docs/GRADIENT_BENCH.md`.
 
 ## How the model is asked
 
@@ -253,6 +285,9 @@ in the header and on the Conversation tab as the campaign goes.
 
 Things Gradient Bench does that this app does not, deliberately or not yet:
 
+- **No instrument control of its own.** The app never talks to a pump or a detector; it
+  waits for an export. The [WinGPC bridge](#running-it-on-wingpc-with-the-bridge) closes
+  that gap for one data system, from outside this repository.
 - **No instrument check or drift chart.** Gradient Bench re-runs one fixed method and
   charts its CRF. Without a score there is nothing to chart, so nothing here tells
   instrument drift from chemistry. Re-run a known method yourself if the column is ageing.
