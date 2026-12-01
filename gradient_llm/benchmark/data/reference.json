@@ -1,0 +1,147 @@
+{
+ "data": "d830376fa012",
+ "version": "1",
+ "note": "Measured once each on Azure OpenAI deployments, as deployed (no reasoning effort set), with the app's own prompt and default settings.",
+ "results": [
+  {
+   "deployment": "gpt-6-astra",
+   "when": "2026-12-01",
+   "reasoning_effort": "",
+   "level": "ready",
+   "label": "Ready",
+   "reading": {
+    "found": 220,
+    "clear": 230,
+    "in_unresolved": 10,
+    "missed": 0,
+    "false": 0,
+    "count_ok": 14,
+    "answered": 14,
+    "grade": "strong"
+   },
+   "compare": {
+    "right": 7,
+    "pairs": 7,
+    "replicate": "tie",
+    "grade": "strong"
+   },
+   "propose": {
+    "valid": 4,
+    "improved": 3,
+    "n": 4,
+    "grade": "strong"
+   },
+   "seconds": {
+    "read": 12.7,
+    "compare": 15.3,
+    "propose": 7.7
+   },
+   "completion_tokens": 13589
+  },
+  {
+   "deployment": "gpt-6-luna",
+   "when": "2026-12-01",
+   "reasoning_effort": "",
+   "level": "care",
+   "label": "Usable with care",
+   "reading": {
+    "found": 217,
+    "clear": 230,
+    "in_unresolved": 5,
+    "missed": 8,
+    "false": 0,
+    "count_ok": 8,
+    "answered": 14,
+    "grade": "usable"
+   },
+   "compare": {
+    "right": 7,
+    "pairs": 7,
+    "replicate": "tie",
+    "grade": "strong"
+   },
+   "propose": {
+    "valid": 4,
+    "improved": 3,
+    "n": 4,
+    "grade": "strong"
+   },
+   "seconds": {
+    "read": 35.8,
+    "compare": 46.6,
+    "propose": 23.6
+   },
+   "completion_tokens": 37250
+  },
+  {
+   "deployment": "gpt-5.4",
+   "when": "2026-12-01",
+   "reasoning_effort": "",
+   "level": "care",
+   "label": "Usable with care",
+   "reading": {
+    "found": 171,
+    "clear": 230,
+    "in_unresolved": 52,
+    "missed": 7,
+    "false": 2,
+    "count_ok": 9,
+    "answered": 14,
+    "grade": "usable"
+   },
+   "compare": {
+    "right": 7,
+    "pairs": 7,
+    "replicate": "tie",
+    "grade": "strong"
+   },
+   "propose": {
+    "valid": 4,
+    "improved": 3,
+    "n": 4,
+    "grade": "strong"
+   },
+   "seconds": {
+    "read": 8.1,
+    "compare": 8.2,
+    "propose": 5.8
+   },
+   "completion_tokens": 7707
+  },
+  {
+   "deployment": "gpt-4o",
+   "when": "2026-12-01",
+   "reasoning_effort": "",
+   "level": "poor",
+   "label": "Not recommended",
+   "reading": {
+    "found": 45,
+    "clear": 230,
+    "in_unresolved": 46,
+    "missed": 139,
+    "false": 69,
+    "count_ok": 3,
+    "answered": 14,
+    "grade": "weak"
+   },
+   "compare": {
+    "right": 4,
+    "pairs": 7,
+    "replicate": "better",
+    "grade": "weak"
+   },
+   "propose": {
+    "valid": 4,
+    "improved": 3,
+    "n": 4,
+    "grade": "strong"
+   },
+   "seconds": {
+    "read": 5.3,
+    "compare": 6.4,
+    "propose": 3.2
+   },
+   "completion_tokens": 3703
+  }
+ ]
+}

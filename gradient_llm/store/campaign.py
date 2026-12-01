@@ -9,6 +9,7 @@
         state.json           the run in flight: proposed, maybe uploaded, maybe read
         traces/run01.txt     every uploaded export, byte for byte
         transcript.jsonl     every model call: what was asked, what came back, tokens, seconds
+        benchmark.json       the deployment benchmark, when it was run from this campaign
 
 Everything is plain text. Copy the folder to another machine and it opens
 intact; delete the app and the record is still readable. Writes go through a
@@ -101,6 +102,8 @@ class Campaign:
     @property
     def prompt_path(self) -> Path: return self.root / "system_prompt.txt"
     @property
+    def benchmark_path(self) -> Path: return self.root / "benchmark.json"
+    @property
     def slug(self) -> str: return self.root.name
 
     # ── reads ───────────────────────────────────────────────────────────
@@ -111,6 +114,7 @@ class Campaign:
     def settings(self) -> dict[str, Any]: return {**DEFAULT_SETTINGS, **self.meta().get("settings", {})}
     def system_prompt(self) -> str: return self.prompt_path.read_text(encoding="utf-8")
     def pending(self) -> Optional[dict[str, Any]]: return read_json(self.state_path)
+    def benchmark(self) -> Optional[dict[str, Any]]: return read_json(self.benchmark_path)
 
     def best(self) -> Optional[int]:
         return self.meta().get("best")
@@ -234,6 +238,13 @@ class Campaign:
             m["settings"] = new
             write_json(self.meta_path, m)
         return new
+
+    def save_benchmark(self, result: dict[str, Any], line: str) -> None:
+        """Keep the deployment benchmark with the campaign it was run for. Its tokens are not the campaign's."""
+        write_json(self.benchmark_path, result)
+        m = self.meta()
+        self._event(m, "deployment benchmarked", line)
+        write_json(self.meta_path, m)
 
     def log_call(self, entry: dict[str, Any]) -> None:
         with open(self.transcript_path, "a", encoding="utf-8") as fh:

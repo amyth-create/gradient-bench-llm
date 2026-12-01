@@ -49,3 +49,11 @@ textarea{width:100%;resize:vertical;line-height:1.5}
 .field input:not([type=number]):not([type=range]),.field select{width:100%}
 h4.mt6{margin-top:24px}
 .small svg.icon{vertical-align:-3px;color:var(--pass)}
+
+/* the deployment benchmark: what it saw, and what that means at the bench */
+ul.expect{list-style:none;padding:0;margin:14px 0 12px;display:grid;gap:10px}
+ul.expect li{font-size:14px;line-height:21px;max-width:92ch}
+ul.expect li .label{display:block;margin-bottom:1px}
+.tile .note .tag{margin-right:6px}
+.step .banner{margin-top:0}
+#benchmark details.disclose,.step details.disclose{margin-top:12px}

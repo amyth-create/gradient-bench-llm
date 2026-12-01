@@ -106,7 +106,7 @@ python -m pytest gradient_llm/tests -q
 python -m gradient_llm.api.app
 ```
 
-The first prints a last line starting with `OK`, the second ends in `32 passed`. The third
+The first prints a last line starting with `OK`, the second ends in `64 passed`. The third
 prints the address to open in a browser on the same PC, **http://127.0.0.1:5052**, and
 keeps running; stop it with Ctrl+C.
 
@@ -170,7 +170,8 @@ python -m gradient_llm.scripts.check_llm
 ```
 
 or with **Check connection** on the Setup tab. The file is read on every request, so
-filling it in needs no restart. Without a key the app still opens campaigns, takes your
+filling it in needs no restart. To see what the deployment is good for, not only whether
+it answers, run the [benchmark](#benchmark-the-deployment-first). Without a key the app still opens campaigns, takes your
 own methods and traces, and records your verdicts; only the model's two steps wait.
 
 ### Run it
@@ -194,6 +195,103 @@ npm run dev                                            # dev server, proxies /ap
 ```
 
 ---
+
+## Benchmark the deployment first
+
+A campaign trusts the model with three things: reading an export, saying which of two runs
+is the better separation, and proposing the next method. On your sample nobody knows the
+right answer to any of them, so a weak deployment only shows itself runs later, in
+instrument time. The benchmark asks the same three things where the answers are known.
+
+It is the first card on the Run tab of a new campaign (**Benchmark the deployment**), it
+stays on the Setup tab afterwards, and it runs from the command line:
+
+```bash
+python -m gradient_llm.scripts.benchmark                 # the deployment in .env
+python -m gradient_llm.scripts.benchmark --effort medium
+```
+
+**What it sends.** 18 requests, built by the same code and under the same JSON schemas as a
+campaign's, with the campaign's own prompt and model settings:
+
+| part | requests | what is scored |
+|---|---|---|
+| **read** | 6 exports, from every peak on its own to a crowded two-minute gradient | the peaks it names against the peaks that are there; its count; peaks it invents, the injection disturbance among them |
+| **compare** | 8 pairs: 4 where the difference is plain, 3 that differ by one or two peaks, and one method injected twice | whether its verdict is the right one; the second injection should be "no difference" |
+| **propose** | 4 runs to improve on | whether the method is inside the limits at the first attempt, and whether it is a better separation than the run shown |
+
+About 290 000 tokens in and one to four minutes. The first request goes out alone: if the
+deployment cannot answer it (a wrong key, a deployment that does not take a JSON schema, an
+output allowance too small for its reasoning), the run stops there and says why. That makes
+it the deployment check as well.
+
+**Where the answers come from.** The chromatograms are simulated from the compound library
+of the [HPLC Simulator](https://github.com/pgboswell/hplc-simulator): the measured retention
+of 21 compounds on a Waters BEH C18 column and 22 on an Agilent Zorbax SB-C18, run through a
+linear-solvent-strength model of a 100 x 2.1 mm column, with detector noise, a baseline that
+rises with %B and an injection disturbance added. Ten methods were taken from a grid of
+22 080 per column. Since every band's position and width is known, so is the truth:
+
+- a **peak** is named when the model gives an apex within a peak width of one that stands
+  on its own in the noise-free signal. One it does not name, but that lies in a stretch it
+  reported as unresolved, is caution and not a miss: the prompt tells the model not to
+  count what it cannot count with confidence;
+- a **count** is right anywhere between the peaks that stand on their own (less those it
+  declared unresolved) and the bands a reader could defend counting, so a shoulder may be
+  counted or not;
+- a **verdict** is right when it agrees with the order the objective gives the two runs
+  (more peaks of their own, then deeper valleys); the pairs were chosen so both agree;
+- a **proposal** is better when the simulator, run at the proposed method, gives a
+  separation ahead of the run the model was shown.
+
+No other model and no peak picker is in the scoring.
+
+**What comes back.** Each part is graded strong, usable or weak, and the three make a
+level:
+
+| level | when | |
+|---|---|---|
+| **Ready** | all three strong | |
+| **Usable with care** | nothing weak in reading or comparing | the result names what to watch |
+| **Not recommended** | reading or comparing is weak | try a higher reasoning effort or another deployment |
+| **Did not finish** | the first request, or a third of them, failed | the deployment check failed; the reason is shown |
+
+with the numbers behind it, a sentence per part on what to expect at the bench, and the time
+and tokens a read and a proposal took. Every task can be opened: the export is drawn with
+what the simulator put in it marked under the axis and the model's reading on top. The grade
+boundaries (for example, strong reading means nine peaks in ten named, nearly all the
+rest declared unresolved, a defensible count on four exports in five, and no more than one
+invented peak per two exports) are in `gradient_llm/benchmark/bench.py`; they are
+judgement, not statistics.
+
+**What four deployments scored.** One run each on 1 December 2026, as deployed (no
+reasoning effort set), with the app's prompt and default settings. The page shows a new
+result next to these.
+
+| deployment | level | peaks named of 230 | left unresolved | missed | not there | verdicts right of 7 | same run twice | better methods of 4 | reading a pair |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|
+| gpt-6-astra | Ready | 220 | 10 | 0 | 0 | 7 | no difference | 3 | 15 s |
+| gpt-6-luna | Usable with care | 217 | 5 | 8 | 0 | 7 | no difference | 3 | 47 s |
+| gpt-5.4 | Usable with care | 171 | 52 | 7 | 2 | 7 | no difference | 3 | 8 s |
+| gpt-4o | Not recommended | 45 | 46 | 139 | 69 | 4 | "better" | 3 | 6 s |
+
+Reading is what tells them apart, then comparing: gpt-4o invents peaks, counts the
+injection disturbance on five exports and calls a repeat injection an improvement. The
+proposing part did not separate these four at all (each improved on the same three runs and
+failed on the same fourth), so read it as a check that proposals are usable, not as a
+ranking. A run was about 282 000 tokens in and one to four minutes.
+
+The result is written to `benchmark.json` in the campaign folder and, keyed by deployment,
+model settings and prompt, to `~/.gradient_llm/benchmarks`, so the next campaign on the
+same deployment starts with it and nothing is paid twice. Change the deployment, the
+reasoning effort or the prompt and the page says the result no longer applies. The
+benchmark's tokens are not counted in the campaign's.
+
+**What it cannot tell you.** The simulated peaks are Gaussian on a clean baseline, and the
+benchmark campaign is one linear segment of at most 10 minutes. A deployment that struggles
+here will struggle more on a real export. One that does well here can still misread a
+crowded real sample, which is why step 4 of the loop stays. And four single proposals say
+whether the model moves in the right direction, not how many runs a whole campaign takes.
 
 ## Your first campaign
 
@@ -236,6 +334,7 @@ later, and the campaign finished or reopened, each with a reason that goes on th
     state.json           the run in flight, so closing the laptop loses nothing
     traces/run01.txt     every uploaded export, byte for byte
     transcript.jsonl     every request and answer, with tokens and seconds
+    benchmark.json       the deployment benchmark, if it was run from this campaign
 ```
 
 All plain text. Writes go through a temporary file and a rename. A discarded run's export
@@ -274,21 +373,26 @@ gradient_llm/
     prompts.py       the two requests and their JSON schemas
     llm.py           .env settings, the client, one structured call
     demo.py          the offline stand-in behind --demo
+  benchmark/
+    sim.py           the simulated instrument: retention, the export, the truth
+    bench.py         the 18 requests, the scoring, the grades and what they mean
+    data/            the compounds, the ten methods with their truth, the exports (NOTICE.md: source and licence)
   prompts/system.txt the instructions: the objective, how to read an export, how to work
   store/campaign.py  a campaign is a folder
   loop.py            THE ENGINE: propose / upload / read / record, and every rule
   jobs.py            background threads the page polls
   api/app.py         Flask routes, a thin translation over loop and store
-  scripts/check_llm.py
-  tests/test_core.py 32 tests, all offline
+  scripts/           check_llm.py, benchmark.py, build_benchmark.py (rebuilds benchmark/data)
+  tests/             64 tests, all offline
 frontend/            React source (Vite); the design system is Gradient Bench's
 ```
 
 ## Tests
 
 ```bash
-python -m pytest gradient_llm/tests -q                 # 32 passed
+python -m pytest gradient_llm/tests -q                 # 64 passed
 ```
 
 No test calls a deployment. A scripted stand-in sits behind the one seam the loop calls
-through, and the chromatograms are synthetic.
+through, and the chromatograms are synthetic. The benchmark is tested with an oracle that
+answers from the simulator's truth, which must score full marks.
