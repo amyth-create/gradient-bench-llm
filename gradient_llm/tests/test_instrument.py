@@ -451,12 +451,30 @@ def test_chromeleon_client_runs_the_loop_through_the_bridge(campaign, bridge):
     assert r["program"] == M.program(METHOD) and r["temperature_c"] == 40 and r["start"] is True
     assert r["symbols"] == {"pct_b": "PumpModule.Pump.%B.Value", "temperature": "ColumnOven.Temperature.Nominal"}
     assert r["injection"]["volume"] == 5 and r["injection"]["position"] == "RA1" and r["instrument"] == "HPLC_1"
-    assert "force" not in r and "take_control_from_others" not in r
+    assert "force" not in r and "take_control_from_others" not in r and r["mine"] == []
     assert export["request"]["channel"] == "UV_VIS_1" and status["request"]["sequence_url"].endswith(".seq")
     # The logon reaches the bridge through its environment and nowhere else.
     assert sub["no_dialog"] == "1" and sub["user"] == "analyst" and sub["has_password"] is True
     everything = json.dumps(calls()) + c.state_path.read_text() + c.meta_path.read_text()
     assert "sekret-0451" not in everything
+
+
+def test_the_bridge_is_told_which_earlier_sequences_are_this_campaigns(campaign, bridge):
+    c, (inst, calls, mp) = campaign, bridge
+    c.edit_instrument(CHROMELEON)
+    L.manual(c, METHOD)
+    L.submit_run(c, inst)
+    L.poll(c, inst)
+    L.skip_read(c)
+    first = L.record(c)["instrument"]["sequence_url"]
+    L.manual(c, {**METHOD, "temperature_c": 45})
+    mp.setenv("FAKE_BRIDGE_MODE", "not_ready")
+    with pytest.raises(I.InstrumentError):
+        L.submit_run(c, inst)
+    mp.delenv("FAKE_BRIDGE_MODE")
+    L.submit_run(c, inst)
+    assert [x["request"]["mine"] for x in calls() if x["command"] == "submit"] == [
+        [], [first], sorted([first, "chrom://pc/Vault/GradientLLM/x.seq"])]
 
 
 def test_a_refused_ready_check_keeps_the_details(campaign, bridge):

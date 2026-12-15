@@ -17,6 +17,8 @@ namespace ChromeleonBridge
     internal static class MethodEditor
     {
         private const double Eps = 1e-6;
+        private const double Tick = 0.001;               // min; Chromeleon keeps method times to hundredths of a second
+        private const double Close = 0.006;              // what counts as the value that was asked for, read back
 
         // ── reading ─────────────────────────────────────────────────────────
         public static string PathOf(IStep step)
@@ -104,17 +106,20 @@ namespace ChromeleonBridge
             if (plan.Nodes.Count < 2) throw new BridgeException("the pump programme needs at least two nodes");
             if (Math.Abs(plan.Nodes[0].TimeMin) > Eps) throw new BridgeException("the first node of the pump programme must be at 0 min");
             for (int i = 1; i < plan.Nodes.Count; i++)
-                if (plan.Nodes[i].TimeMin <= plan.Nodes[i - 1].TimeMin + Eps)
-                    throw new BridgeException("the nodes of the pump programme must be in time order");
+                if (plan.Nodes[i].TimeMin < plan.Nodes[i - 1].TimeMin + Tick)
+                    throw new BridgeException("the nodes of the pump programme must be in time order and at least 0.001 min apart");
             foreach (var n in plan.Nodes)
                 if (n.PctB < -Eps || n.PctB > 100 + Eps) throw new BridgeException("%B must lie between 0 and 100");
 
             string prefix = plan.PumpPrefix;
             if (string.IsNullOrEmpty(prefix))
             {
+                // The pump is everything before the %B segment: PumpModule.Pump.%B.Value and Pump_1.%B both work.
                 var parts = plan.PctBPath.Split('.');
-                if (parts.Length < 3) throw new BridgeException("\"" + plan.PctBPath + "\" does not look like a pump %B property (expected e.g. PumpModule.Pump.%B.Value)");
-                prefix = string.Join(".", parts.Take(parts.Length - 2)) + ".";
+                int at = Array.FindIndex(parts, x => x.StartsWith("%B", StringComparison.OrdinalIgnoreCase));
+                if (at < 0 && parts.Length >= 3) at = parts.Length - 2;      // a pump that names its channel differently
+                if (at < 1) throw new BridgeException("\"" + plan.PctBPath + "\" does not look like a pump %B property (expected e.g. PumpModule.Pump.%B.Value)");
+                prefix = string.Join(".", parts.Take(at)) + ".";
             }
             if (!prefix.EndsWith(".")) prefix += ".";
 
@@ -123,6 +128,10 @@ namespace ChromeleonBridge
             var run = script.Stages[SeparationMethodStage.Run];
             var stop = script.Stages[SeparationMethodStage.StopRun];
             double end = plan.Nodes[plan.Nodes.Count - 1].TimeMin;
+
+            // What Chromeleon already objects to in the template is the template's business, not this edit's.
+            var template = new List<string>();
+            CollectErrors(script, template);
 
             // 1. What the pump is told at one time step: the template's own set (flow, %B, %C, %D, curve), in its wording.
             var group = new List<KeyValuePair<string, string>>();
@@ -199,7 +208,8 @@ namespace ChromeleonBridge
             // 9. Chromeleon's own verdict on the edited script.
             var errors = new List<string>();
             CollectErrors(script, errors);
-            if (errors.Count > 0) throw new BridgeException("Chromeleon reports errors in the edited method; nothing was queued.", errors.Distinct());
+            var fresh = errors.Distinct().Except(template).ToList();
+            if (fresh.Count > 0) throw new BridgeException("Chromeleon reports errors in the edited method; nothing was queued.", fresh);
 
             // 10. Read back what is now in the script, and refuse anything that is not what was asked for.
             var readback = new List<object>();
@@ -215,7 +225,7 @@ namespace ChromeleonBridge
                     }
             bool same = got.Count == plan.Nodes.Count;
             for (int i = 0; same && i < got.Count; i++)
-                same = Math.Abs(got[i].TimeMin - plan.Nodes[i].TimeMin) < 0.006 && Math.Abs(got[i].PctB - plan.Nodes[i].PctB) < 0.006;
+                same = Math.Abs(got[i].TimeMin - plan.Nodes[i].TimeMin) < Close && Math.Abs(got[i].PctB - plan.Nodes[i].PctB) < Close;
             if (!same)
                 throw new BridgeException("the method read back from Chromeleon is not the method that was asked for; nothing was queued.",
                     got.Select(n => string.Format(CultureInfo.InvariantCulture, "{0:0.###} min {1:0.###} %B", n.TimeMin, n.PctB)));
@@ -225,6 +235,7 @@ namespace ChromeleonBridge
                 { "gradient", readback }, { "temperature_c", plan.TemperatureC }, { "stop_min", Minutes(stop.Time) },
                 { "pump_steps_per_node", group.Select(g => g.Key).ToList() },
                 { "pct_b_steps_before_run", before }, { "temperature_steps", temps },
+                { "template_errors", template.Distinct().ToList() },
             };
         }
 
@@ -260,7 +271,7 @@ namespace ChromeleonBridge
             try
             {
                 step.ValueAsDouble = value;
-                if (step.ValueAsDouble.HasValue && Math.Abs(step.ValueAsDouble.Value - value) < 1e-6) return;
+                if (step.ValueAsDouble.HasValue && Math.Abs(step.ValueAsDouble.Value - value) < Close) return;
             }
             catch (Exception e) { last = e.Message; }
 
@@ -272,7 +283,7 @@ namespace ChromeleonBridge
                 foreach (var candidate in unit.Length > 0 ? new[] { num + " " + unit, num } : new[] { num })
                 {
                     var r = expr.TrySet(candidate, ExpressionParseOptions.None);
-                    if (r != null && r.IsValid && step.ValueAsDouble.HasValue && Math.Abs(step.ValueAsDouble.Value - value) < 1e-6) return;
+                    if (r != null && r.IsValid && step.ValueAsDouble.HasValue && Math.Abs(step.ValueAsDouble.Value - value) < Close) return;
                     if (r != null && !r.IsValid) last = r.ErrorMessage;
                 }
             }

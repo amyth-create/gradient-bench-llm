@@ -281,6 +281,9 @@ def submit_run(c: Campaign, inst: I.Instrument, run: Optional[int] = None, *, co
                "comment": M.describe(pend["method"])}
         if cur:
             pend.setdefault("instrument_attempts", []).append(cur)
+        earlier = [b for r in c.runs() for b in [r.get("instrument") or {}, *r.get("instrument_attempts", [])]]
+        earlier += pend.get("instrument_attempts", [])
+        job["earlier_sequences"] = sorted({b["sequence_url"] for b in earlier if b.get("sequence_url")})
         block = {"driver": cfg["mode"], "state": "submitting", "sequence_name": name, "submitted_at": now(),
                  "program": prog, "temperature_c": job["temperature_c"],
                  "settings": {k: cfg[k] for k in ("instrument", "template_method", "folder", "injection_volume",

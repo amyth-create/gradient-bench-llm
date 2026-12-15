@@ -219,7 +219,7 @@ def report(cfg: Mapping[str, Any], pre: Mapping[str, Any]) -> dict[str, Any]:
         b_path, t_path = str(cfg.get("pct_b_path") or ""), str(cfg.get("temperature_path") or "")
         nodes = []
         for ts in (run or {}).get("time_steps") or []:
-            for st in _walk(ts.get("steps") or []):
+            for st in ts.get("steps") or []:            # top level only: that is where the bridge rewrites the timetable
                 if b_path and st.get("path") == b_path:
                     nodes.append({"time_min": ts.get("time_min"), "pct_b": _leading_number(st.get("value")),
                                   "value": st.get("value")})

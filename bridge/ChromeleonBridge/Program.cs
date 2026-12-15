@@ -84,7 +84,10 @@ namespace ChromeleonBridge
             string json = Json.Write(result);
             if (!string.IsNullOrEmpty(responsePath)) File.WriteAllText(responsePath, json, new UTF8Encoding(false));
             Console.Out.WriteLine(json);
-            return Equals(result["ok"], true) ? 0 : 1;
+            Console.Out.Flush();
+            int code = Equals(result["ok"], true) ? 0 : 1;
+            if (command != "version") Environment.Exit(code);   // the answer is written: do not let an SDK thread keep the process open
+            return code;
         }
 
         /// <summary>Kept out of Main so that a missing SDK assembly fails here, inside the try, with a message.</summary>
