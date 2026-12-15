@@ -6,7 +6,7 @@
         system_prompt.txt    the prompt this campaign was created with, and keeps
         runs.json            the record: every run, its method, the model's reading, the verdict
         runs.csv             the same record, flat, for a spreadsheet (rewritten on every run)
-        state.json           the run in flight: proposed, maybe uploaded, maybe read
+        state.json           the run in flight: proposed, maybe on the instrument, maybe uploaded, maybe read
         traces/run01.txt     every uploaded export, byte for byte
         transcript.jsonl     every model call: what was asked, what came back, tokens, seconds
 
@@ -28,6 +28,7 @@ from typing import Any, Optional
 
 from .. import APP_VERSION
 from ..core import method as M
+from .. import instrument as I
 
 MARKER = ".gradient_llm"
 REGISTRY = Path(os.path.expanduser("~")) / ".gradient_llm" / "recent.json"
@@ -111,6 +112,7 @@ class Campaign:
     def settings(self) -> dict[str, Any]: return {**DEFAULT_SETTINGS, **self.meta().get("settings", {})}
     def system_prompt(self) -> str: return self.prompt_path.read_text(encoding="utf-8")
     def pending(self) -> Optional[dict[str, Any]]: return read_json(self.state_path)
+    def instrument(self) -> dict[str, Any]: return I.clean(self.meta().get("instrument"))
 
     def best(self) -> Optional[int]:
         return self.meta().get("best")
@@ -235,6 +237,28 @@ class Campaign:
             write_json(self.meta_path, m)
         return new
 
+    def edit_instrument(self, updates: dict[str, Any], reason: str = "") -> dict[str, Any]:
+        """How runs reach the instrument. Nothing here is a secret: logons live in the environment, not in the folder."""
+        m = self.meta()
+        old = I.clean(m.get("instrument"))
+        new = I.clean({**old, **{k: v for k, v in updates.items() if k in I.DEFAULTS}})
+        changed = sorted(k for k in new if new[k] != old[k])
+        if not changed:
+            return old
+        pend = self.pending()
+        if pend is not None and (pend.get("instrument") or {}).get("state") in I.LIVE:
+            raise RuntimeError("A run is on the instrument. Its settings can be changed once that run has ended.")
+        material = sorted(set(changed) & I.MATERIAL)
+        if material and self.runs() and not reason.strip():
+            raise ValueError(
+                f"{', '.join(k.replace('_', ' ') for k in material)} {'says' if len(material) == 1 else 'say'} how the "
+                f"recorded runs were injected. Changing {'it' if len(material) == 1 else 'them'} after runs exist needs a reason.")
+        detail = "; ".join(f"{k}: {old[k]!r} -> {new[k]!r}" for k in changed)
+        self._event(m, "instrument settings edited", detail + (f": {reason.strip()}" if reason.strip() else ""))
+        m["instrument"] = new
+        write_json(self.meta_path, m)
+        return new
+
     def log_call(self, entry: dict[str, Any]) -> None:
         with open(self.transcript_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -308,7 +332,7 @@ class Campaign:
             "finished": bool(m.get("finished")), "archived": bool(m.get("archived")),
             "max_segments": m["limits"]["max_segments"],
             "usage": m.get("usage", {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "seconds": 0.0}),
-            "in_flight": self.pending() is not None,
+            "in_flight": self.pending() is not None, "instrument_mode": I.clean(m.get("instrument"))["mode"],
         }
 
 
@@ -353,7 +377,7 @@ def create(parent_dir: str | Path, info: dict[str, Any], *, limits: Optional[dic
     meta = {
         "format": 1, "app_version": APP_VERSION, "created_at": now(),
         "info": {f: str(info.get(f) or "").strip() for f in INFO_FIELDS},
-        "limits": lim, "settings": st, "budget": budget, "budget_original": budget,
+        "limits": lim, "settings": st, "instrument": I.clean(None), "budget": budget, "budget_original": budget,
         "finished": False, "ended_at": None, "end_reason": "", "best": None, "archived": False,
         "usage": {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "seconds": 0.0},
         "history": [{"when": now(), "event": "created", "detail": f"budget {budget} methods"}],
