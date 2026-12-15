@@ -106,7 +106,7 @@ python -m pytest gradient_llm/tests -q
 python -m gradient_llm.api.app
 ```
 
-The first prints a last line starting with `OK`, the second ends in `64 passed`. The third
+The first prints a last line starting with `OK`, the second ends in `93 passed`. The third
 prints the address to open in a browser on the same PC, **http://127.0.0.1:5052**, and
 keeps running; stop it with Ctrl+C.
 
@@ -323,6 +323,61 @@ Press **New campaign**. The wizard asks for:
 The model is told how many runs are left and plans around it. The budget can be extended
 later, and the campaign finished or reopened, each with a reason that goes on the record.
 
+## Connecting the instrument (Chromeleon 7)
+
+By default the app is manual: it shows the method, you run it, you upload the export. With
+a Thermo Scientific HPLC under Chromeleon 7 and an SDK licence, the app can do step 2
+itself: create the sequence, start it, watch it, and collect the trace.
+
+```
+Run tab ─ approve ─▶ loop.submit_run ─▶ ChromeleonBridge.exe submit ─▶ Chromeleon queue ─▶ HPLC
+Run tab ◀─ trace ─── loop.poll ◀────── ChromeleonBridge.exe status / export ◀──────────────┘
+```
+
+1. **Build the bridge** on the Chromeleon PC: `cd bridge\ChromeleonBridge` then
+   `dotnet build -c Release`. Details, the logon variables and the first-run checklist are
+   in [`bridge/README.md`](bridge/README.md). Run this app on the same PC.
+2. **Make a template** instrument method in Chromeleon for your column: flow, pressure
+   limits, equilibration, detector, acquisition. Each run is a copy of it in which only %B
+   over time, the oven temperature and the stop time are replaced.
+3. **Setup tab → The instrument → through Chromeleon.** Fill in the instrument, the folder
+   for new sequences and the template's URL, press **Check the instrument**, and take the
+   %B and temperature symbols it finds in the template. Injection volume, vial position,
+   detector channel and an optional wash (%B, ramp, hold) are set here too.
+4. **Run tab.** Step 2 now shows the whole pump programme (gradient, then wash) and a
+   **Send run N to the instrument…** button, then **Inject run N now**. Nothing is injected
+   without that second click on that one run.
+
+What holds, whatever the model proposes:
+
+| rule | where |
+|---|---|
+| Only a method inside the campaign's limits is injected; the gate is run again right before the instrument | `loop.submit_run` |
+| One injection per approval, of the run the page was showing | `/api/instrument/submit` needs `approved` and the run number |
+| What is about to be injected is written to `state.json` before Chromeleon is asked | `loop.submit_run` |
+| Chromeleon's ready check decides whether the queue starts; it is never forced | `Commands.Submit` |
+| Nobody else's control, queue or sequence is touched | `Commands.Submit`, `Commands.Abort` |
+| A run in flight is stopped before its method can be discarded | `loop.discard` |
+| If the bridge does not answer, the app says it does not know, and asks you to look before sending again | state `unknown` |
+| The file drop always works, so a lost connection never blocks a campaign | `loop.add_upload` |
+
+A run survives closing the app: Chromeleon owns it, and the sequence URL is in `state.json`.
+The page asks about it every 15 s while it is open and collects the trace when the
+injection is finished. A recorded run keeps how it was injected (`instrument` in
+`runs.json`: sequence, programme, times).
+
+Tell the model about the wash and the re-equilibration in *Fixed parts of the method*; the
+trace it reads runs to the end of the wash.
+
+**Not yet run on an instrument.** The bridge compiles against the Chromeleon 7.2.10 SDK and
+the Python side is tested against a simulated instrument and a stand-in for the bridge, but
+no part of this has driven a real HPLC. The first-run checklist in `bridge/README.md` lists
+the eight things to confirm on the bench, in order.
+
+To try the screens with no instrument: start with `--demo` and choose *on a simulated
+instrument* on the Setup tab. Traces are computed from the pump programme and say
+SIMULATED in their first line.
+
 ## A campaign is a folder
 
 ```
@@ -331,7 +386,7 @@ later, and the campaign finished or reopened, each with a reason that goes on th
     system_prompt.txt    the instructions this campaign's requests start with
     runs.json            the record: method, rationale, reading, verdict, notes
     runs.csv             the same record, flat, rewritten on every run (opens in Excel)
-    state.json           the run in flight, so closing the laptop loses nothing
+    state.json           the run in flight (and where it is on the instrument), so closing the laptop loses nothing
     traces/run01.txt     every uploaded export, byte for byte
     transcript.jsonl     every request and answer, with tokens and seconds
     benchmark.json       the deployment benchmark, if it was run from this campaign
@@ -352,6 +407,8 @@ in the header and on the Conversation tab as the campaign goes.
 
 Things Gradient Bench does that this app does not, deliberately or not yet:
 
+- **One vendor.** The instrument seam (`gradient_llm/instrument/base.py`, five functions)
+  has one real driver, Chromeleon 7. Other data systems still go through the file drop.
 - **No instrument check or drift chart.** Gradient Bench re-runs one fixed method and
   charts its CRF. Without a score there is nothing to chart, so nothing here tells
   instrument drift from chemistry. Re-run a known method yourself if the column is ageing.
@@ -378,21 +435,27 @@ gradient_llm/
     bench.py         the 18 requests, the scoring, the grades and what they mean
     data/            the compounds, the ten methods with their truth, the exports (NOTICE.md: source and licence)
   prompts/system.txt the instructions: the objective, how to read an export, how to work
+  instrument/
+    base.py          the five things an instrument does, the campaign's settings for one
+    chromeleon.py    Chromeleon 7: starts the bridge, one question per process
+    simulated.py     no instrument: for the tests and --demo
   store/campaign.py  a campaign is a folder
-  loop.py            THE ENGINE: propose / upload / read / record, and every rule
+  loop.py            THE ENGINE: propose / inject or upload / read / record, and every rule
   jobs.py            background threads the page polls
   api/app.py         Flask routes, a thin translation over loop and store
   scripts/           check_llm.py, benchmark.py, build_benchmark.py (rebuilds benchmark/data)
-  tests/             64 tests, all offline
+  tests/             93 tests, all offline (test_instrument.py: programme, settings, loop with an instrument, bridge client)
+bridge/ChromeleonBridge/    the C# program that talks to the Chromeleon SDK (Windows, built on the bench PC)
 frontend/            React source (Vite); the design system is Gradient Bench's
 ```
 
 ## Tests
 
 ```bash
-python -m pytest gradient_llm/tests -q                 # 64 passed
+python -m pytest gradient_llm/tests -q                 # 93 passed
 ```
 
-No test calls a deployment. A scripted stand-in sits behind the one seam the loop calls
-through, and the chromatograms are synthetic. The benchmark is tested with an oracle that
-answers from the simulator's truth, which must score full marks.
+No test calls a deployment or an instrument. A scripted stand-in sits behind the seam the
+loop calls the model through, a simulated instrument behind the seam it calls the
+instrument through, and the chromatograms are synthetic. The benchmark is tested with an
+oracle that answers from the simulator's truth, which must score full marks.

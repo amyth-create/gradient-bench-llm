@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    ChromeleonBridge: a small console program that drives Chromeleon 7 through its SDK.
+    Build it on the PC that has the Chromeleon client installed:
+
+        dotnet build -c Release
+        dotnet build -c Release -p:ChromeleonBin="D:\Thermo\Chromeleon\bin"     (another install folder)
+        dotnet build -c Release -p:PlatformTarget=x64                           (a 64-bit Chromeleon)
+
+    Thermo.Chromeleon.Sdk.dll is copied next to the exe; it finds the rest of Chromeleon through the registry.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <AssemblyName>ChromeleonBridge</AssemblyName>
+    <RootNamespace>ChromeleonBridge</RootNamespace>
+    <Version>0.1.0</Version>
+    <!-- The 7.2 SDK checks at start-up that its host is a 32-bit (x86) process. -->
+    <PlatformTarget Condition="'$(PlatformTarget)' == ''">x86</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(ChromeleonBin)' == ''">
+    <ChromeleonBin Condition="Exists('C:\Program Files\Thermo\Chromeleon\bin\Thermo.Chromeleon.Sdk.dll')">C:\Program Files\Thermo\Chromeleon\bin</ChromeleonBin>
+    <ChromeleonBin Condition="'$(ChromeleonBin)' == ''">C:\Program Files (x86)\Thermo\Chromeleon\bin</ChromeleonBin>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Thermo.Chromeleon.Sdk">
+      <HintPath>$(ChromeleonBin)\Thermo.Chromeleon.Sdk.dll</HintPath>
+      <SpecificVersion>false</SpecificVersion>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="System.Transactions" />
+    <Reference Include="System.Web.Extensions" />
+    <!-- Lets `dotnet build` target .NET Framework 4.8 without the Visual Studio targeting pack. -->
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <Target Name="CheckChromeleonSdk" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(ChromeleonBin)\Thermo.Chromeleon.Sdk.dll')"
+           Text="Thermo.Chromeleon.Sdk.dll was not found in '$(ChromeleonBin)'. Pass the Chromeleon bin folder: dotnet build -p:ChromeleonBin=&quot;...&quot;" />
+  </Target>
+
+</Project>

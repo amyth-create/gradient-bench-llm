@@ -204,3 +204,38 @@ def limits_text(limits: Mapping[str, Any]) -> str:
         f"{limits['step_temp']:g} °C; anything finer is rounded, and nodes must be at least "
         f"{limits['step_time']:g} min apart",
     ])
+
+
+def program(method: Mapping[str, Any], wash_pct_b: float | None = None, wash_ramp_min: float = 0.5,
+            wash_hold_min: float = 0.0) -> list[dict[str, float]]:
+    """The whole pump programme of one injection: the method's gradient, then an optional column wash.
+
+    The gradient is what the model proposes and what the limits gate. The wash
+    is the same for every run of a campaign, so it is a setting of the
+    instrument, not a part of the method: a ramp of ``wash_ramp_min`` to
+    ``wash_pct_b`` after the last node and a hold of ``wash_hold_min`` there.
+    A wash below the gradient's final %B becomes a hold at that final %B.
+    Re-equilibration is not here: it happens before the next injection, at the
+    first node's %B.
+    """
+    nodes = [{"time_min": float(n["time_min"]), "pct_b": float(n["pct_b"])} for n in method["gradient"]]
+    if wash_pct_b is not None:
+        wash = _num(wash_pct_b, "wash %B")
+        ramp, hold = _num(wash_ramp_min, "wash ramp"), _num(wash_hold_min, "wash hold")
+        if not 0 <= wash <= 100:
+            raise ValueError("the wash %B must lie between 0 and 100")
+        if ramp < 0 or hold < 0:
+            raise ValueError("the wash ramp and hold cannot be negative")
+        t, b = nodes[-1]["time_min"], nodes[-1]["pct_b"]
+        if wash > b + 1e-6 and ramp > 0:
+            t = round(t + ramp, 6)
+            b = wash
+            nodes.append({"time_min": t, "pct_b": b})
+        if hold > 0:
+            nodes.append({"time_min": round(t + hold, 6), "pct_b": b})
+    for a, b in zip(nodes, nodes[1:]):
+        if b["time_min"] <= a["time_min"]:
+            raise ValueError("the pump programme's times must increase")
+    if any(not 0 <= n["pct_b"] <= 100 for n in nodes):
+        raise ValueError("the pump programme's %B must lie between 0 and 100")
+    return nodes

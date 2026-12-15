@@ -5,6 +5,7 @@ import Icon from '../components/Icon.jsx'
 import { Banner, Busy, Err, Field, Light, Skeleton } from '../components/ui.jsx'
 import { INFO_FIELDS } from './Campaign.jsx'
 import { modelLamp } from '../App.jsx'
+import { InstrumentSetup } from '../components/Instrument.jsx'
 import Benchmark from '../components/Benchmark.jsx'
 
 function Model({ llm, settings, onSaved }) {
@@ -108,6 +109,7 @@ export default function Setup({ st, reload }) {
       </div>
       <Model llm={st.llm} settings={d.settings} onSaved={saved} />
       <Benchmark llm={st.llm} campaign={d.folder} dep={`${st.llm?.deployment}|${JSON.stringify(d.settings)}`} onDone={saved} />
+      <InstrumentSetup st={st} onSaved={saved} />
       <Facts d={d} onSaved={saved} />
       <div className="card">
         <div className="cardhead"><h3>Limits on the method</h3><span className="muted"><Icon name="lock" /> fixed when the campaign was created</span></div>

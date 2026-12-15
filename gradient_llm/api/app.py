@@ -14,17 +14,20 @@ from __future__ import annotations
 import math
 import os
 import tempfile
+import threading
 import traceback
 from typing import Any
 
 from flask import Flask, jsonify, request, send_from_directory
 
 from .. import APP_VERSION, jobs
+from .. import instrument as I
 from .. import loop as L
 from ..core import llm as LLM
 from ..core import method as M
 from ..benchmark import bench as B
 from ..core import trace as T
+from ..instrument import chromeleon as CM
 from ..store import campaign as C
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -49,6 +52,8 @@ def create_app(demo: bool = False) -> Flask:
     app = Flask(__name__, static_folder=None)
     app.config["OPEN"] = {"campaign": None}
     app.config["DEMO"] = bool(demo)
+    app.config["SIMULATED"] = I.Simulated(seconds_per_min=1.0)
+    poll_lock = threading.Lock()
 
     def current() -> C.Campaign:
         c = app.config["OPEN"]["campaign"]
@@ -61,6 +66,36 @@ def create_app(demo: bool = False) -> Flask:
             from ..core.demo import demo_asker
             return demo_asker()
         return LLM.azure_asker()
+
+    def instrument(c: C.Campaign) -> I.Instrument:
+        mode = c.instrument()["mode"]
+        if mode == "chromeleon":
+            return I.Chromeleon()
+        if mode == "simulated":
+            if not app.config["DEMO"]:
+                raise RuntimeError("The simulated instrument only runs when the app is started with --demo. "
+                                   "Choose manual or Chromeleon on the Setup tab.")
+            return app.config["SIMULATED"]
+        raise RuntimeError("This campaign is set to manual: run the method yourself and upload the export. "
+                           "Connect an instrument on the Setup tab to have the app inject.")
+
+    def instrument_view(c: C.Campaign) -> dict[str, Any]:
+        cfg = c.instrument()
+        need = I.missing(cfg)
+        out = {"mode": cfg["mode"], "missing": need, "ready": cfg["mode"] != "manual" and not need,
+               "name": cfg["instrument"] or ("Simulated HPLC" if cfg["mode"] == "simulated" else ""),
+               "injection_volume": cfg["injection_volume"], "position": cfg["position"], "channel": cfg["channel"],
+               "template_method": cfg["template_method"], "wash": I.wash(cfg)}
+        if cfg["mode"] == "chromeleon":
+            b = CM.status()
+            out["bridge_found"] = b["found"]
+            if not b["found"]:
+                out["ready"] = False
+                out["missing"] = need + ["ChromeleonBridge.exe"]
+        if cfg["mode"] == "simulated" and not app.config["DEMO"]:
+            out["ready"] = False
+            out["missing"] = ["the app started with --demo"]
+        return out
 
     def llm_status() -> dict[str, Any]:
         if app.config["DEMO"]:
@@ -248,8 +283,12 @@ def create_app(demo: bool = False) -> Flask:
         p = c.pending()
         if p is None:
             return None
+        try:
+            program = L.program_of(c, p["method"])
+        except ValueError:
+            program = None
         return {**p, "step": L.pending_step(p), "gradient": M.gradient_table(p["method"]),
-                "describe": M.describe(p["method"])}
+                "describe": M.describe(p["method"]), "program": program}
 
     @app.get("/api/state")
     def state():
@@ -258,7 +297,7 @@ def create_app(demo: bool = False) -> Flask:
         c = current()
         return ok({"campaign": c.summary(), "info": c.info(), "limits": c.limits(), "settings": c.settings(),
                    "budget": c.budget(), "next": L.next_step(c).__dict__, "pending": pending_view(c),
-                   "llm": llm_status()})
+                   "instrument": instrument_view(c), "llm": llm_status()})
 
     # ── the loop ────────────────────────────────────────────────────────
     @app.post("/api/suggest")
@@ -315,8 +354,82 @@ def create_app(demo: bool = False) -> Flask:
 
     @app.post("/api/discard")
     def discard():
-        L.discard(current())
+        c = current()
+        p = c.pending()
+        L.discard(c, instrument(c) if p is not None and L.instrument_live(p) else None)
         return ok({"next": L.next_step(current()).__dict__})
+
+    # ── the instrument ──────────────────────────────────────────────────
+    @app.post("/api/instrument/submit")
+    def instrument_submit():
+        """Inject the method in flight. ``approved`` and ``run`` are the analyst's click on that one method."""
+        c = current()
+        b = request.get_json(silent=True) or {}
+        if b.get("approved") is not True or b.get("run") is None:
+            raise ValueError("An injection needs the analyst's approval of that run. Look at the pump programme "
+                             "and press the button that says inject.")
+        inst = instrument(c)
+        run_n, confirm = int(b["run"]), bool(b.get("confirm_unknown"))
+        def _work(prog):
+            L.submit_run(c, inst, run_n, confirm_unknown=confirm, progress=prog)
+            return {"pending": pending_view(c)}
+        return ok({"job": jobs.submit("Sending the method to the instrument", _work).as_dict()})
+
+    @app.post("/api/instrument/poll")
+    def instrument_poll():
+        """Where the run is. The page calls this while a run is on; one question at a time."""
+        c = current()
+        p = c.pending()
+        if p is not None and p.get("instrument") and not p.get("trace") and poll_lock.acquire(blocking=False):
+            try:
+                L.poll(c, instrument(c))
+            finally:
+                poll_lock.release()
+        return ok({"pending": pending_view(c), "next": L.next_step(c).__dict__})
+
+    @app.post("/api/instrument/abort")
+    def instrument_abort():
+        c = current()
+        L.abort_run(c, instrument(c))
+        return ok({"pending": pending_view(c)})
+
+    @app.get("/api/instrument")
+    def instrument_settings():
+        c = current()
+        return ok({"config": c.instrument(), "view": instrument_view(c), "modes": list(I.MODES),
+                   "material": sorted(I.MATERIAL), "n_runs": len(c.runs()), "demo": app.config["DEMO"],
+                   "bridge": CM.status()})
+
+    @app.post("/api/instrument/config")
+    def instrument_config():
+        c = current()
+        b = request.get_json(silent=True) or {}
+        updates = b.get("updates") or {}
+        if updates.get("mode") == "simulated" and not app.config["DEMO"]:
+            raise ValueError("The simulated instrument is only offered when the app is started with --demo.")
+        return ok({"config": c.edit_instrument(updates, str(b.get("reason") or "")), "view": instrument_view(c)})
+
+    @app.post("/api/instrument/check")
+    def instrument_check():
+        """Ask the data system: is the instrument there and idle, and do the template's symbols exist."""
+        c = current()
+        inst = instrument(c)
+        cfg = c.instrument()
+        def _work(prog):
+            prog("asking the data system about the instrument and the template")
+            return {"report": I.report(cfg, inst.preflight(cfg))}
+        return ok({"job": jobs.submit("Checking the instrument", _work).as_dict()})
+
+    @app.post("/api/instrument/discover")
+    def instrument_discover():
+        """What the data system offers: instruments and data vaults, for filling in the settings."""
+        c = current()
+        if c.instrument()["mode"] != "chromeleon" and not (request.get_json(silent=True) or {}).get("force"):
+            raise RuntimeError("Choose Chromeleon as the instrument mode first.")
+        def _work(prog):
+            prog("asking Chromeleon which instruments and data vaults it knows")
+            return {"info": I.Chromeleon().info()}
+        return ok({"job": jobs.submit("Asking Chromeleon", _work).as_dict()})
 
     # ── the budget and the ending ───────────────────────────────────────
     @app.post("/api/budget/extend")

@@ -8,6 +8,11 @@
        │           └ the export is copied into the campaign folder, untouched
        └ the model proposes a method inside the campaign's limits (or the analyst enters one)
 
+With an instrument connected, "upload" is done for the analyst: the method is
+sent to the data system after the analyst approves the injection, the run is
+watched, and its trace is collected the way an uploaded file would be. The
+file drop stays, for the day the connection does not.
+
 Every rule lives here, so the API is a thin translation layer:
 
     one run at a time   a proposed method stays in flight until it is recorded or discarded
@@ -16,20 +21,27 @@ Every rule lives here, so the API is a thin translation layer:
     the budget          proposing stops when the budget is spent or the campaign is closed
     the analyst decides the model's verdict is a recommendation; what is recorded is what
                         the analyst confirmed
+    the analyst injects nothing reaches the instrument without the analyst's approval of
+                        that one run, and only a method that has passed the gate
 
 A RUN ALREADY ON THE INSTRUMENT ALWAYS FINISHES. The budget and the closed
 flag block proposing, never uploading, reading or recording.
 """
 from __future__ import annotations
 
+import os
 import shutil
+import tempfile
+import threading
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 from .core import method as M
 from .core import prompts as P
 from .core import trace as T
+from . import instrument as I
 from .core.llm import Asker
 from .store.campaign import Campaign, now
 
@@ -39,15 +51,21 @@ VERDICTS = ("better", "worse", "tie")
 
 @dataclass
 class NextStep:
-    action: str          # propose | upload | read | check | budget | finished
+    action: str          # propose | upload | running | read | check | budget | finished
     title: str
     detail: str
     blocked: bool = False
 
 
+def instrument_live(pend: dict[str, Any]) -> bool:
+    """True while the run in flight is, or may be, on the instrument."""
+    block = pend.get("instrument") or {}
+    return block.get("state") in I.LIVE or (block.get("state") == "unknown" and bool(block.get("sequence_url")))
+
+
 def pending_step(pend: dict[str, Any]) -> str:
     if not pend.get("trace"):
-        return "upload"
+        return "running" if instrument_live(pend) else "upload"
     if not pend.get("reading") and not pend.get("read_skipped"):
         return "read"
     return "check"
@@ -57,7 +75,8 @@ def next_step(c: Campaign) -> NextStep:
     pend = c.pending()
     if pend is not None:
         st = pending_step(pend)
-        return NextStep(st, {"upload": "Upload the chromatogram", "read": "Have the model read the trace",
+        return NextStep(st, {"upload": "Upload the chromatogram",
+                             "running": "The run is on the instrument", "read": "Have the model read the trace",
                              "check": "Check the reading and record"}[st], "")
     b = c.budget()
     if b["finished"]:
@@ -165,10 +184,13 @@ def manual(c: Campaign, proposal: dict[str, Any], reason: str = "") -> dict[str,
 
 
 # ── upload ──────────────────────────────────────────────────────────────────
-def add_upload(c: Campaign, src: str | Path, original_name: str) -> dict[str, Any]:
+def add_upload(c: Campaign, src: str | Path, original_name: str, *, from_instrument: bool = False) -> dict[str, Any]:
     pend = c.pending()
     if pend is None:
         raise RuntimeError("There is no method in flight to attach a trace to. Get a method first, run it, then upload.")
+    if instrument_live(pend) and not from_instrument:
+        raise RuntimeError("This run is on the instrument and its trace is collected when it ends. Stop the run first "
+                           "if you want to upload a file for it instead.")
     tr = T.load(src)                       # refuses anything that is not a chromatogram before it is kept
     ext = Path(original_name).suffix.lower() or ".txt"
     if ext not in (".txt", ".csv", ".asc", ".dat", ".tsv"):
@@ -181,6 +203,185 @@ def add_upload(c: Campaign, src: str | Path, original_name: str) -> dict[str, An
     pend.update(trace=name, original_name=original_name, uploaded_at=now(), reading=None, read_skipped=False,
                 trace_facts=tr.facts())
     pend.get("usage", {}).pop("read", None)
+    c.save_pending(pend)
+    return pend
+
+
+# ── the instrument ──────────────────────────────────────────────────────────
+_SUBMITTING: set[str] = set()                # campaigns with a submit call under way in this process
+_SUBMIT_LOCK = threading.Lock()
+KEPT = ("sequence_url", "injection_url", "method_url", "applied", "warnings", "ready_check", "method_check", "sim")
+
+
+def program_of(c: Campaign, method: dict[str, Any]) -> list[dict[str, float]]:
+    """The pump programme one injection of ``method`` runs: its gradient, then the campaign's wash."""
+    return M.program(method, **I.wash(c.instrument()))
+
+
+def submit_run(c: Campaign, inst: I.Instrument, run: Optional[int] = None, *, confirm_unknown: bool = False,
+               progress=lambda s: None) -> dict[str, Any]:
+    """Send the method in flight to the instrument and start it. The analyst's approval is the caller's to get.
+
+    What is about to happen is written to state.json BEFORE the data system is
+    asked, so a crash between the two leaves a trail and not a mystery
+    injection.
+    """
+    pend = c.pending()
+    if pend is None:
+        raise RuntimeError("There is no method in flight to run. Get a method first.")
+    if run is not None and int(run) != pend["run"]:
+        raise RuntimeError(f"The page is out of date: the method in flight is run {pend['run']}, not run {run}. "
+                           f"Reload and look at the method again before injecting.")
+    if pend.get("trace"):
+        raise RuntimeError("This run already has its trace. Discard the run to inject the method again.")
+    cur = pend.get("instrument") or {}
+    if instrument_live(pend):
+        raise RuntimeError("This method is already on the instrument.")
+    if cur.get("state") == "unknown" and not confirm_unknown:
+        raise RuntimeError(
+            f"The last attempt to start this run ended without an answer, so it is not known whether sequence "
+            f"{cur.get('sequence_name')!r} is on the instrument. Look at the instrument's queue in the data system; "
+            f"if the sequence is not there or has not run, confirm that and send again.")
+    cfg = c.instrument()
+    if cfg["mode"] == "manual":
+        raise RuntimeError("This campaign is set to manual: run the method yourself and upload the export. "
+                           "Connect an instrument on the Setup tab to have the app inject.")
+    need = I.missing(cfg)
+    if need:
+        raise ValueError("The instrument is not fully set up. Still needed on the Setup tab: " + ", ".join(need) + ".")
+    ok, msg = M.check(c.limits(), pend["method"])       # the gate, once more, right before the instrument
+    if not ok:
+        raise ValueError(f"this method is outside the campaign's limits and will not be injected: {msg}")
+    prog = program_of(c, pend["method"])
+    n = pend["run"]
+    name = f"{c.slug[:48]}-run{n:02d}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    job = {"sequence_name": name, "method_name": f"run{n:02d}", "injection_name": f"{c.slug[:48]}-run{n:02d}",
+           "program": prog, "temperature_c": float(pend["method"]["temperature_c"]),
+           "description": f"Gradient LLM, campaign {c.info().get('name') or c.slug}, run {n}: {M.describe(pend['method'])}",
+           "comment": M.describe(pend["method"])}
+    if cur:
+        pend.setdefault("instrument_attempts", []).append(cur)
+    block = {"driver": cfg["mode"], "state": "submitting", "sequence_name": name, "submitted_at": now(),
+             "program": prog, "temperature_c": job["temperature_c"],
+             "settings": {k: cfg[k] for k in ("instrument", "template_method", "folder", "injection_volume",
+                                              "position", "channel")}}
+    pend["instrument"] = block
+    c.save_pending(pend)
+    key = str(c.root)
+    with _SUBMIT_LOCK:
+        _SUBMITTING.add(key)
+    try:
+        progress("the data system is creating the sequence and running its ready check")
+        res = inst.submit(cfg, job)
+    except Exception as e:
+        resp = getattr(e, "response", {}) or {}
+        block.update({k: resp[k] for k in KEPT if resp.get(k) is not None})
+        unknown = getattr(e, "unknown", not isinstance(e, I.InstrumentError))
+        block.update(state="unknown" if unknown else "failed", error=str(e), ended_at=now())
+        c.save_pending(pend)
+        if isinstance(e, I.InstrumentError):
+            raise
+        raise I.InstrumentError(f"The run could not be started ({type(e).__name__}: {e}).", unknown=True) from e
+    finally:
+        with _SUBMIT_LOCK:
+            _SUBMITTING.discard(key)
+    block.update({k: res[k] for k in KEPT if res.get(k) is not None})
+    block.update(state="queued", started_at=now())
+    c.save_pending(pend)
+    return pend
+
+
+def poll(c: Campaign, inst: I.Instrument) -> Optional[dict[str, Any]]:
+    """Ask the instrument about the run in flight; collect its trace when it has finished.
+
+    Safe to call at any time and after a restart: everything it needs is in state.json.
+    """
+    pend = c.pending()
+    if pend is None or pend.get("trace"):
+        return pend
+    block = pend.get("instrument")
+    if not block:
+        return pend
+    if block.get("state") == "submitting" and str(c.root) not in _SUBMITTING:
+        block.update(state="unknown", ended_at=now(),
+                     error="The app stopped while the run was being started, so it is not known whether it started.")
+        c.save_pending(pend)
+        return pend
+    if not instrument_live(pend) or not block.get("sequence_url"):
+        return pend
+    cfg = c.instrument()
+    try:
+        st = inst.status(cfg, block)
+    except I.InstrumentError as e:                       # not being able to ask is not the run failing
+        block.update(checked_at=now(), poll_error=str(e))
+        c.save_pending(pend)
+        return pend
+    block.pop("poll_error", None)
+    block.update(checked_at=now(), online=st.get("online") or {}, messages=st.get("instrument_messages") or [],
+                 injection_status=(st.get("injection") or {}).get("status"),
+                 instrument_state=(st.get("instrument") or {}).get("run_state"))
+    state = st.get("state")
+    if state == "not_queued":
+        block["misses"] = int(block.get("misses", 0)) + 1
+        if block["misses"] >= 2:
+            block.update(state="failed", ended_at=now(),
+                         error="The sequence is not in the instrument's queue and its injection has not run.")
+    elif state in ("failed", "cancelled"):
+        msgs = st.get("run_messages") or []
+        said = "; ".join(str(m.get("message", "")) for m in msgs[-3:] if m.get("message"))
+        block.update(state=state, ended_at=now(), run_messages=msgs,
+                     error=("The run was stopped before it finished." if state == "cancelled" else
+                            "The run did not finish.") + (f" The data system says: {said}" if said else ""))
+    elif state == "finished":
+        block.update(state="finished", misses=0)
+        c.save_pending(pend)
+        return _collect(c, inst, cfg)
+    elif state in ("queued", "running", "uploading"):
+        block.update(state=state, misses=0)
+        if state == "running":
+            block.setdefault("running_since", now())
+    c.save_pending(pend)
+    return pend
+
+
+def _collect(c: Campaign, inst: I.Instrument, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Fetch the finished run's trace and hand it to ``add_upload``, the same door a dropped file comes through."""
+    pend = c.pending()
+    block = pend["instrument"]
+    head = [f"Campaign\t{c.info().get('name') or c.slug}", f"Run\t{pend['run']}",
+            f"Method\t{M.describe(pend['method'])}"]
+    fd, tmp = tempfile.mkstemp(suffix=".txt")
+    os.close(fd)
+    try:
+        info = inst.fetch(cfg, block, Path(tmp), head)
+        pend = add_upload(c, tmp, f"{block['sequence_name']}.txt", from_instrument=True)
+    except (I.InstrumentError, ValueError) as e:         # stays "finished": the next poll tries again
+        block.update(checked_at=now(), collect_error=str(e))
+        c.save_pending(pend)
+        return pend
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    block = pend["instrument"]
+    block.pop("collect_error", None)
+    block.update(state="collected", collected_at=now(), channel=info.get("channel"), points=info.get("points"))
+    c.save_pending(pend)
+    return pend
+
+
+def abort_run(c: Campaign, inst: I.Instrument) -> Optional[dict[str, Any]]:
+    """Stop the run in flight on the instrument. The method stays in flight: send it again, upload, or discard."""
+    pend = c.pending()
+    if pend is None or not instrument_live(pend):
+        return pend
+    block = pend["instrument"]
+    if not block.get("sequence_url"):
+        raise RuntimeError("The run is still being started. Try again in a few seconds.")
+    res = inst.abort(c.instrument(), block)
+    block.update(state="cancelled", ended_at=now(), abort=res,
+                 error="Stopped from this app." + (" " + str(res["note"]) if res.get("note") else ""))
     c.save_pending(pend)
     return pend
 
@@ -272,16 +473,28 @@ def record(c: Campaign, verdict: Optional[str] = None, note: str = "") -> dict[s
         "compared_to": best, "note": note.strip(), "best_after": best_after, "recorded_at": now(),
         "usage": pend.get("usage", {}),
     }
+    if pend.get("instrument"):
+        run["instrument"] = pend["instrument"]             # how this run was injected: sequence, programme, times
+    if pend.get("instrument_attempts"):
+        run["instrument_attempts"] = pend["instrument_attempts"]
     c.append_run(run, best_after)
     c.save_pending(None)
     return run
 
 
-def discard(c: Campaign) -> None:
-    """Drop the run in flight. An uploaded export is moved aside, never deleted: it was bench time."""
+def discard(c: Campaign, inst: Optional[I.Instrument] = None) -> None:
+    """Drop the run in flight. An uploaded export is moved aside, never deleted: it was bench time.
+
+    A run that is on the instrument is stopped first; a method is never dropped
+    from the record while its injection carries on unwatched.
+    """
     pend = c.pending()
     if pend is None:
         return
+    if instrument_live(pend):
+        if inst is None:
+            raise RuntimeError("This run is on the instrument. Stop the run before discarding the method.")
+        abort_run(c, inst)
     if pend.get("trace"):
         src = c.trace_path(pend["trace"])
         if src.exists():

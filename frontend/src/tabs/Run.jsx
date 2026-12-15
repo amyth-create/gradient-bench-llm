@@ -4,6 +4,7 @@ import { useAsync, g, kTok } from '../hooks'
 import Icon from '../components/Icon.jsx'
 import Chromatogram, { Legend } from '../components/Chromatogram.jsx'
 import MethodForm, { blankMethod, methodErrors } from '../components/MethodForm.jsx'
+import { InstrumentRun } from '../components/Instrument.jsx'
 import Benchmark from '../components/Benchmark.jsx'
 import { Banner, Busy, Err, Tag, Meter, GradientTable, GradientPlot, Tile, Segmented, Disclose, BudgetActions, VERDICT_WORD } from '../components/ui.jsx'
 
@@ -55,6 +56,8 @@ export default function Run({ st, reload, setTab }) {
   const autoRead = useRef(null)
 
   const p = st.pending, b = st.budget, c = st.campaign, llm = st.llm
+  const inst = st.instrument, wired = inst && inst.mode !== 'manual'
+  const onInstrument = p?.step === 'running'
   const step = p?.step || 'propose'
   const blocked = st.next.blocked
   const best = c.best
@@ -161,7 +164,7 @@ export default function Run({ st, reload, setTab }) {
         )}
         {p && (
           <>
-            <p className="lead"><b>Run this on the HPLC, changing nothing else, then upload the exported trace below.</b></p>
+            <p className="lead"><b>{wired ? 'Check this method, then send it to the instrument below. Nothing is injected until you say so.' : 'Run this on the HPLC, changing nothing else, then upload the exported trace below.'}</b></p>
             <div className="grid g48">
               <GradientTable rows={p.gradient} T={p.method.temperature_c} />
               <div className="grid g2">
@@ -184,10 +187,12 @@ export default function Run({ st, reload, setTab }) {
 
       {/* step 2 */}
       {p && (
-        <section className={`card step ${step === 'upload' ? 'now' : 'done'}`} aria-labelledby="s2">
-          <div className="stephead"><span className="n">Step 2</span><h2 id="s2">Upload the chromatogram</h2>
-            <span className="state">{p.trace ? <Tag kind="pass"><Icon name="check" size={11} />{p.original_name}</Tag> : <Tag>waiting for the trace</Tag>}</span></div>
-          <div className={`drop ${over ? 'over' : ''} ${p.trace ? 'small' : ''}`} role="button" tabIndex={0}
+        <section className={`card step ${step === 'upload' || onInstrument ? 'now' : 'done'}`} aria-labelledby="s2">
+          <div className="stephead"><span className="n">Step 2</span><h2 id="s2">{wired || onInstrument ? 'Run it on the instrument' : 'Upload the chromatogram'}</h2>
+            <span className="state">{p.trace ? <Tag kind="pass"><Icon name="check" size={11} />{p.original_name}</Tag> : onInstrument ? <Tag kind="info">on the instrument</Tag> : <Tag>waiting for the trace</Tag>}</span></div>
+          {!p.trace && (wired || onInstrument) && <InstrumentRun st={st} reload={reload} setTab={setTab} />}
+          {!p.trace && wired && !onInstrument && <p className="muted small mt3 mb0">Or run it yourself and give the app the export:</p>}
+          {!onInstrument && <div className={`drop ${over ? 'over' : ''} ${p.trace || wired ? 'small' : ''}`} role="button" tabIndex={0}
                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileRef.current.click() }}
                onDragOver={(e) => { e.preventDefault(); setOver(true) }} onDragLeave={() => setOver(false)}
                onDrop={(e) => { e.preventDefault(); setOver(false); onFiles([...e.dataTransfer.files]) }}
@@ -195,8 +200,8 @@ export default function Run({ st, reload, setTab }) {
             <input ref={fileRef} type="file" style={{ display: 'none' }} accept=".txt,.TXT,.csv,.CSV,.asc,.dat,.tsv" onChange={(e) => { onFiles([...e.target.files]); e.target.value = '' }} />
             <Icon name="upload" size={p.trace ? 16 : 22} />
             <div className="big">{p.trace ? 'Drop a different file to replace it' : 'Drop the exported ASCII file here, or click to choose'}</div>
-            {!p.trace && <div className="muted">Time in the first column, signal in the second; any header is fine. The file is copied into the campaign folder and kept as it is. No peak picking is run on it: the model reads the file itself.</div>}
-          </div>
+            {!p.trace && !wired && <div className="muted">Time in the first column, signal in the second; any header is fine. The file is copied into the campaign folder and kept as it is. No peak picking is run on it: the model reads the file itself.</div>}
+          </div>}
           {sent && (
             <p className="muted mt2 mb0">{trace.lines} lines, about {kTok(trace.tokens_est)} tokens. {sent.mode === 'verbatim'
               ? 'It fits the per-trace allowance, so the model is sent the file as written.'
