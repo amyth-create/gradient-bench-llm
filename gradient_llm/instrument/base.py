@@ -51,7 +51,18 @@ LABELS = {"instrument": "the instrument", "template_method": "the template instr
 
 #: A run in one of these states is on the instrument: nothing else may be injected or uploaded for it.
 LIVE = ("submitting", "queued", "running", "uploading", "finished")
-STATES = LIVE + ("collected", "failed", "cancelled", "unknown")
+#: The app does not know whether the run is on the instrument: the analyst has to look before it is sent again.
+UNSURE = ("unknown", "detached")
+STATES = LIVE + UNSURE + ("collected", "failed", "cancelled")
+
+
+def is_live(block: Optional[Mapping[str, Any]]) -> bool:
+    """True while a run is, or may be, on the instrument and this app is still watching it.
+
+    ``unknown`` with a sequence URL counts: the sequence exists and can be asked about.
+    """
+    block = block or {}
+    return block.get("state") in LIVE or (block.get("state") == "unknown" and bool(block.get("sequence_url")))
 
 
 class InstrumentError(RuntimeError):

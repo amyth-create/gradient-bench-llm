@@ -67,17 +67,22 @@ def create_app(demo: bool = False) -> Flask:
             return demo_asker()
         return LLM.azure_asker()
 
-    def instrument(c: C.Campaign) -> I.Instrument:
-        mode = c.instrument()["mode"]
+    def instrument(c: C.Campaign, driver: str = "") -> I.Instrument:
+        """The instrument a new run would go to. With ``driver``, the one a run in flight was started on:
+        that run is watched and stopped through the driver that started it, whatever the settings say now."""
+        mode = driver or c.instrument()["mode"]
         if mode == "chromeleon":
             return I.Chromeleon()
         if mode == "simulated":
-            if not app.config["DEMO"]:
+            if not driver and not app.config["DEMO"]:
                 raise RuntimeError("The simulated instrument only runs when the app is started with --demo. "
                                    "Choose manual or Chromeleon on the Setup tab.")
             return app.config["SIMULATED"]
         raise RuntimeError("This campaign is set to manual: run the method yourself and upload the export. "
                            "Connect an instrument on the Setup tab to have the app inject.")
+
+    def in_flight(c: C.Campaign, p: dict[str, Any]) -> I.Instrument:
+        return instrument(c, str((p.get("instrument") or {}).get("driver") or ""))
 
     def instrument_view(c: C.Campaign) -> dict[str, Any]:
         cfg = c.instrument()
@@ -356,7 +361,7 @@ def create_app(demo: bool = False) -> Flask:
     def discard():
         c = current()
         p = c.pending()
-        L.discard(c, instrument(c) if p is not None and L.instrument_live(p) else None)
+        L.discard(c, in_flight(c, p) if p is not None and not p.get("trace") and L.instrument_live(p) else None)
         return ok({"next": L.next_step(current()).__dict__})
 
     # ── the instrument ──────────────────────────────────────────────────
@@ -380,9 +385,9 @@ def create_app(demo: bool = False) -> Flask:
         """Where the run is. The page calls this while a run is on; one question at a time."""
         c = current()
         p = c.pending()
-        if p is not None and p.get("instrument") and not p.get("trace") and poll_lock.acquire(blocking=False):
+        if p is not None and not p.get("trace") and L.instrument_live(p) and poll_lock.acquire(blocking=False):
             try:
-                L.poll(c, instrument(c))
+                L.poll(c, in_flight(c, p))
             finally:
                 poll_lock.release()
         return ok({"pending": pending_view(c), "next": L.next_step(c).__dict__})
@@ -390,7 +395,16 @@ def create_app(demo: bool = False) -> Flask:
     @app.post("/api/instrument/abort")
     def instrument_abort():
         c = current()
-        L.abort_run(c, instrument(c))
+        p = c.pending()
+        if p is not None and not p.get("trace") and L.instrument_live(p):
+            L.abort_run(c, in_flight(c, p))
+        return ok({"pending": pending_view(c)})
+
+    @app.post("/api/instrument/detach")
+    def instrument_detach():
+        """Stop watching the run without touching the instrument: the way out when the data system is unreachable."""
+        c = current()
+        L.detach_run(c)
         return ok({"pending": pending_view(c)})
 
     @app.get("/api/instrument")

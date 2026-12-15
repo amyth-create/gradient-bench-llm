@@ -259,6 +259,133 @@ def test_the_simulated_trace_follows_the_gradient():
     assert 5 < last(fast) < 10 < last(slow) < 20
 
 
+# ── what several hands on state.json must not break ─────────────────────────
+def test_a_campaign_from_before_the_instrument_is_manual_and_runs_as_before(campaign, tmp_path):
+    c = campaign
+    m = c.meta()
+    del m["instrument"]                                                        # a folder written by the app before this
+    C.write_json(c.meta_path, m)
+    assert c.instrument()["mode"] == "manual" and c.summary()["instrument_mode"] == "manual"
+    p = L.manual(c, METHOD)
+    assert L.pending_step(p) == "upload" and L.program_of(c, p["method"]) == M.program(METHOD)
+    f = tmp_path / "x.txt"
+    I.base.write_export(f, [("x", "y")], [], *chromatogram(M.program(METHOD), 40))
+    assert L.pending_step(L.add_upload(c, f, "x.txt")) == "read"
+    L.skip_read(c)
+    run = L.record(c)
+    assert "instrument" not in run and c.best() == 1
+
+
+def test_the_collected_export_tells_the_model_the_whole_pump_programme(campaign):
+    c = campaign
+    c.edit_instrument({"wash_pct_b": 100, "wash_ramp_min": 0.5, "wash_hold_min": 2})
+    L.manual(c, {"gradient": [{"time_min": 0, "pct_b": 5}, {"time_min": 15, "pct_b": 60}], "temperature_c": 40})
+    L.submit_run(c, instant())
+    p = L.poll(c, instant())
+    text = c.trace_path(p["trace"]).read_text()
+    assert "Pump programme\t0 min 5 %B; 15 min 60 %B; 15.5 min 100 %B (wash); 17.5 min 100 %B (wash)" in text
+    sent, _ = T.for_model(T.load(c.trace_path(p["trace"])), 150_000)
+    assert "(wash)" in sent and p["trace_facts"]["t_end"] == pytest.approx(17.5, abs=0.01)
+
+
+def test_an_answer_that_arrives_after_a_stop_does_not_bring_the_run_back(campaign):
+    c = campaign
+    L.manual(c, METHOD)
+
+    class StoppedMeanwhile(I.Simulated):
+        """The analyst presses stop while the status question is still out."""
+        def status(self, cfg, handle):
+            L.abort_run(c, self)
+            return {"state": "running", "injection": {"status": "Running"}}
+
+    inst = StoppedMeanwhile(seconds_per_min=60.0)
+    L.submit_run(c, inst)
+    p = L.poll(c, inst)
+    assert p["instrument"]["state"] == "cancelled" and c.pending()["instrument"]["state"] == "cancelled"
+
+
+def test_a_trace_is_not_attached_to_a_run_that_was_stopped_while_it_was_fetched(campaign):
+    c = campaign
+    L.manual(c, METHOD)
+
+    class StoppedMeanwhile(I.Simulated):
+        def fetch(self, cfg, handle, out, header):
+            L.detach_run(c)
+            return super().fetch(cfg, handle, out, header)
+
+    L.submit_run(c, instant())
+    p = L.poll(c, StoppedMeanwhile(seconds_per_min=0.0))
+    assert p["trace"] is None and p["instrument"]["state"] == "detached" and not list(c.traces.glob("run*"))
+
+
+def test_two_polls_at_once_collect_one_trace(campaign):
+    import threading
+    c, inst = campaign, instant()
+    L.manual(c, METHOD)
+    L.submit_run(c, inst)
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(L.poll(c, inst))) for _ in range(6)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    p = c.pending()
+    assert p["instrument"]["state"] == "collected" and p["trace"] == "run01.txt" and len(out) == 6
+    assert [f.name for f in c.traces.iterdir()] == ["run01.txt"]
+
+
+def test_stop_watching_leaves_the_instrument_alone_and_frees_the_upload(campaign, tmp_path):
+    c, inst = campaign, I.Simulated(seconds_per_min=60.0)
+    L.manual(c, METHOD)
+    L.submit_run(c, inst)
+    p = L.detach_run(c)
+    assert p["instrument"]["state"] == "detached" and L.pending_step(p) == "upload" and inst.aborted == set()
+    with pytest.raises(RuntimeError, match="not known whether"):               # it may still be running there
+        L.submit_run(c, inst)
+    f = tmp_path / "x.txt"
+    I.base.write_export(f, [("x", "y")], [], *chromatogram(M.program(METHOD), 40))
+    assert L.add_upload(c, f, "x.txt")["trace"] == "run01.txt"
+
+
+def test_settings_cannot_change_under_a_run_that_may_be_on_the_instrument(campaign):
+    c = campaign
+    L.manual(c, METHOD)
+    p = c.pending()
+    p["instrument"] = {"driver": "simulated", "state": "unknown", "sequence_name": "s", "sequence_url": "sim://x"}
+    c.save_pending(p)
+    with pytest.raises(RuntimeError, match="on the instrument"):
+        c.edit_instrument({"mode": "manual"})
+    L.detach_run(c)
+    assert c.edit_instrument({"mode": "manual"})["mode"] == "manual"
+
+
+def test_a_sequence_that_ended_without_its_injection_fails_on_the_second_look(campaign):
+    c = campaign
+    L.manual(c, METHOD)
+    L.submit_run(c, instant())
+
+    class Ended(I.Simulated):
+        def status(self, cfg, handle):
+            return {"state": "ended", "injection": {"status": "Idle"}}
+
+    assert L.poll(c, Ended())["instrument"]["state"] == "queued"
+    p = L.poll(c, Ended())
+    assert p["instrument"]["state"] == "failed" and "without its injection" in p["instrument"]["error"]
+
+
+def test_discarding_an_injected_run_leaves_a_trail_and_a_replaced_trace_is_marked(campaign, tmp_path):
+    c, inst = campaign, instant()
+    L.manual(c, METHOD)
+    L.submit_run(c, inst)
+    L.poll(c, inst)
+    f = tmp_path / "mine.txt"
+    I.base.write_export(f, [("x", "y")], [], *chromatogram(M.program(METHOD), 40))
+    p = L.add_upload(c, f, "mine.txt")
+    assert p["instrument"]["state"] == "collected" and p["instrument"]["replaced_by_upload"]
+    name = p["instrument"]["sequence_name"]
+    L.discard(c)
+    last = c.meta()["history"][-1]
+    assert last["event"] == "run discarded after injection" and name in last["detail"] and c.pending() is None
+
+
 # ── the Chromeleon client, against a stand-in for the bridge ────────────────
 FAKE_BRIDGE = r'''#!{python}
 import json, os, sys
@@ -437,6 +564,18 @@ def test_api_runs_a_method_on_the_simulated_instrument(tmp_path, monkeypatch):
     assert p["step"] == "read" and p["instrument"]["state"] == "collected"
     assert job("/api/read")["state"] == "done"
     assert cl.post("/api/record", json={}).get_json()["run"]["instrument"]["state"] == "collected"
+
+    # a run started in --demo can still be watched, stopped and discarded when the app comes back without it
+    assert job("/api/suggest")["state"] == "done"
+    app.config["SIMULATED"].seconds_per_min = 60.0
+    assert job("/api/instrument/submit", {"run": 2, "approved": True})["state"] == "done"
+    plain = create_app(demo=False)
+    plain.config["OPEN"]["campaign"] = app.config["OPEN"]["campaign"]
+    pc = plain.test_client()
+    assert pc.post("/api/instrument/poll").get_json()["pending"]["instrument"]["state"] == "running"
+    assert pc.post("/api/instrument/submit", json={"run": 2, "approved": True}).status_code == 400
+    assert pc.post("/api/instrument/detach").get_json()["pending"]["instrument"]["state"] == "detached"
+    assert pc.post("/api/discard").get_json()["next"]["action"] == "propose"
 
     # the simulated instrument is refused outside --demo
     real = create_app(demo=False)

@@ -59,8 +59,7 @@ class NextStep:
 
 def instrument_live(pend: dict[str, Any]) -> bool:
     """True while the run in flight is, or may be, on the instrument."""
-    block = pend.get("instrument") or {}
-    return block.get("state") in I.LIVE or (block.get("state") == "unknown" and bool(block.get("sequence_url")))
+    return I.is_live(pend.get("instrument"))
 
 
 def pending_step(pend: dict[str, Any]) -> str:
@@ -203,19 +202,38 @@ def add_upload(c: Campaign, src: str | Path, original_name: str, *, from_instrum
     pend.update(trace=name, original_name=original_name, uploaded_at=now(), reading=None, read_skipped=False,
                 trace_facts=tr.facts())
     pend.get("usage", {}).pop("read", None)
+    block = pend.get("instrument")
+    if block and block.get("state") == "collected" and not from_instrument:
+        block["replaced_by_upload"] = now()          # the trace on record is no longer the one the instrument gave
     c.save_pending(pend)
     return pend
 
 
 # ── the instrument ──────────────────────────────────────────────────────────
+# state.json is written from more than one thread once an instrument is connected: the job that
+# starts a run, the page's polls, a click on stop. _RUN_LOCK guards every read-decide-write of the
+# run in flight. It is never held while the data system is being asked (that can take minutes), so
+# each function re-reads the state after its call and only writes if it is still the same attempt.
+_RUN_LOCK = threading.RLock()
 _SUBMITTING: set[str] = set()                # campaigns with a submit call under way in this process
-_SUBMIT_LOCK = threading.Lock()
 KEPT = ("sequence_url", "injection_url", "method_url", "applied", "warnings", "ready_check", "method_check", "sim")
 
 
 def program_of(c: Campaign, method: dict[str, Any]) -> list[dict[str, float]]:
     """The pump programme one injection of ``method`` runs: its gradient, then the campaign's wash."""
     return M.program(method, **I.wash(c.instrument()))
+
+
+def program_text(method: dict[str, Any], prog: list[dict[str, float]]) -> str:
+    """The programme in one line, the wash marked, for the header of a collected export."""
+    n = len(method["gradient"])
+    return "; ".join(f"{node['time_min']:g} min {node['pct_b']:g} %B" + (" (wash)" if k >= n else "")
+                     for k, node in enumerate(prog))
+
+
+def _same_attempt(pend: Optional[dict[str, Any]], name: str) -> bool:
+    return (pend is not None and not pend.get("trace")
+            and (pend.get("instrument") or {}).get("sequence_name") == name)
 
 
 def submit_run(c: Campaign, inst: I.Instrument, run: Optional[int] = None, *, confirm_unknown: bool = False,
@@ -226,68 +244,70 @@ def submit_run(c: Campaign, inst: I.Instrument, run: Optional[int] = None, *, co
     asked, so a crash between the two leaves a trail and not a mystery
     injection.
     """
-    pend = c.pending()
-    if pend is None:
-        raise RuntimeError("There is no method in flight to run. Get a method first.")
-    if run is not None and int(run) != pend["run"]:
-        raise RuntimeError(f"The page is out of date: the method in flight is run {pend['run']}, not run {run}. "
-                           f"Reload and look at the method again before injecting.")
-    if pend.get("trace"):
-        raise RuntimeError("This run already has its trace. Discard the run to inject the method again.")
-    cur = pend.get("instrument") or {}
-    if instrument_live(pend):
-        raise RuntimeError("This method is already on the instrument.")
-    if cur.get("state") == "unknown" and not confirm_unknown:
-        raise RuntimeError(
-            f"The last attempt to start this run ended without an answer, so it is not known whether sequence "
-            f"{cur.get('sequence_name')!r} is on the instrument. Look at the instrument's queue in the data system; "
-            f"if the sequence is not there or has not run, confirm that and send again.")
-    cfg = c.instrument()
-    if cfg["mode"] == "manual":
-        raise RuntimeError("This campaign is set to manual: run the method yourself and upload the export. "
-                           "Connect an instrument on the Setup tab to have the app inject.")
-    need = I.missing(cfg)
-    if need:
-        raise ValueError("The instrument is not fully set up. Still needed on the Setup tab: " + ", ".join(need) + ".")
-    ok, msg = M.check(c.limits(), pend["method"])       # the gate, once more, right before the instrument
-    if not ok:
-        raise ValueError(f"this method is outside the campaign's limits and will not be injected: {msg}")
-    prog = program_of(c, pend["method"])
-    n = pend["run"]
-    name = f"{c.slug[:48]}-run{n:02d}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    job = {"sequence_name": name, "method_name": f"run{n:02d}", "injection_name": f"{c.slug[:48]}-run{n:02d}",
-           "program": prog, "temperature_c": float(pend["method"]["temperature_c"]),
-           "description": f"Gradient LLM, campaign {c.info().get('name') or c.slug}, run {n}: {M.describe(pend['method'])}",
-           "comment": M.describe(pend["method"])}
-    if cur:
-        pend.setdefault("instrument_attempts", []).append(cur)
-    block = {"driver": cfg["mode"], "state": "submitting", "sequence_name": name, "submitted_at": now(),
-             "program": prog, "temperature_c": job["temperature_c"],
-             "settings": {k: cfg[k] for k in ("instrument", "template_method", "folder", "injection_volume",
-                                              "position", "channel")}}
-    pend["instrument"] = block
-    c.save_pending(pend)
     key = str(c.root)
-    with _SUBMIT_LOCK:
-        _SUBMITTING.add(key)
+    with _RUN_LOCK:
+        pend = c.pending()
+        if pend is None:
+            raise RuntimeError("There is no method in flight to run. Get a method first.")
+        if run is not None and int(run) != pend["run"]:
+            raise RuntimeError(f"The page is out of date: the method in flight is run {pend['run']}, not run {run}. "
+                               f"Reload and look at the method again before injecting.")
+        if pend.get("trace"):
+            raise RuntimeError("This run already has its trace. Discard the run to inject the method again.")
+        cur = pend.get("instrument") or {}
+        if instrument_live(pend):
+            raise RuntimeError("This method is already on the instrument.")
+        if cur.get("state") in I.UNSURE and not confirm_unknown:
+            raise RuntimeError(
+                f"It is not known whether sequence {cur.get('sequence_name')!r} from the last attempt is on the "
+                f"instrument. Look at the instrument's queue in the data system; if the sequence is not there or "
+                f"has not run, confirm that and send again.")
+        cfg = c.instrument()
+        if cfg["mode"] == "manual":
+            raise RuntimeError("This campaign is set to manual: run the method yourself and upload the export. "
+                               "Connect an instrument on the Setup tab to have the app inject.")
+        need = I.missing(cfg)
+        if need:
+            raise ValueError("The instrument is not fully set up. Still needed on the Setup tab: " + ", ".join(need) + ".")
+        ok, msg = M.check(c.limits(), pend["method"])       # the gate, once more, right before the instrument
+        if not ok:
+            raise ValueError(f"this method is outside the campaign's limits and will not be injected: {msg}")
+        prog = program_of(c, pend["method"])
+        n = pend["run"]
+        name = f"{c.slug[:48]}-run{n:02d}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        job = {"sequence_name": name, "method_name": f"run{n:02d}", "injection_name": f"{c.slug[:48]}-run{n:02d}",
+               "program": prog, "temperature_c": float(pend["method"]["temperature_c"]),
+               "description": f"Gradient LLM, campaign {c.info().get('name') or c.slug}, run {n}: {M.describe(pend['method'])}",
+               "comment": M.describe(pend["method"])}
+        if cur:
+            pend.setdefault("instrument_attempts", []).append(cur)
+        block = {"driver": cfg["mode"], "state": "submitting", "sequence_name": name, "submitted_at": now(),
+                 "program": prog, "temperature_c": job["temperature_c"],
+                 "settings": {k: cfg[k] for k in ("instrument", "template_method", "folder", "injection_volume",
+                                                  "position", "channel")}}
+        pend["instrument"] = block
+        _SUBMITTING.add(key)                             # before the state says "submitting", so no poll sees an orphan
+        c.save_pending(pend)
+    # While the state is "submitting" nothing else writes state.json: poll, stop, upload and discard all refuse.
     try:
         progress("the data system is creating the sequence and running its ready check")
         res = inst.submit(cfg, job)
     except Exception as e:
         resp = getattr(e, "response", {}) or {}
-        block.update({k: resp[k] for k in KEPT if resp.get(k) is not None})
-        unknown = getattr(e, "unknown", not isinstance(e, I.InstrumentError))
-        block.update(state="unknown" if unknown else "failed", error=str(e), ended_at=now())
-        c.save_pending(pend)
+        with _RUN_LOCK:
+            block.update({k: resp[k] for k in KEPT if resp.get(k) is not None})
+            unknown = getattr(e, "unknown", not isinstance(e, I.InstrumentError))
+            block.update(state="unknown" if unknown else "failed", error=str(e), ended_at=now())
+            c.save_pending(pend)
+            _SUBMITTING.discard(key)
         if isinstance(e, I.InstrumentError):
             raise
         raise I.InstrumentError(f"The run could not be started ({type(e).__name__}: {e}).", unknown=True) from e
-    finally:
-        with _SUBMIT_LOCK:
-            _SUBMITTING.discard(key)
-    block.update({k: res[k] for k in KEPT if res.get(k) is not None})
-    block.update(state="queued", started_at=now())
-    c.save_pending(pend)
+    with _RUN_LOCK:
+        block.update({k: res[k] for k in KEPT if res.get(k) is not None})
+        block.update(state="queued", started_at=now())
+        c.save_pending(pend)
+        _SUBMITTING.discard(key)                         # after the state has left "submitting"
     return pend
 
 
@@ -296,94 +316,147 @@ def poll(c: Campaign, inst: I.Instrument) -> Optional[dict[str, Any]]:
 
     Safe to call at any time and after a restart: everything it needs is in state.json.
     """
-    pend = c.pending()
-    if pend is None or pend.get("trace"):
-        return pend
-    block = pend.get("instrument")
-    if not block:
-        return pend
-    if block.get("state") == "submitting" and str(c.root) not in _SUBMITTING:
-        block.update(state="unknown", ended_at=now(),
-                     error="The app stopped while the run was being started, so it is not known whether it started.")
-        c.save_pending(pend)
-        return pend
-    if not instrument_live(pend) or not block.get("sequence_url"):
-        return pend
+    with _RUN_LOCK:
+        pend = c.pending()
+        if pend is None or pend.get("trace"):
+            return pend
+        block = pend.get("instrument")
+        if not block:
+            return pend
+        if block.get("state") == "submitting" and str(c.root) not in _SUBMITTING:
+            block.update(state="unknown", ended_at=now(),
+                         error="The app stopped while the run was being started, so it is not known whether it started.")
+            c.save_pending(pend)
+            return pend
+        if not instrument_live(pend) or not block.get("sequence_url"):
+            return pend
+        name, handle = block["sequence_name"], dict(block)
     cfg = c.instrument()
     try:
-        st = inst.status(cfg, block)
+        st, problem = inst.status(cfg, handle), None
     except I.InstrumentError as e:                       # not being able to ask is not the run failing
-        block.update(checked_at=now(), poll_error=str(e))
+        st, problem = {}, str(e)
+    with _RUN_LOCK:
+        pend = c.pending()
+        if not _same_attempt(pend, name) or not instrument_live(pend):
+            return pend                                  # stopped, detached or replaced while the question was out
+        block = pend["instrument"]
+        block["checked_at"] = now()
+        if problem is not None:
+            block["poll_error"] = problem
+            c.save_pending(pend)
+            return pend
+        block.pop("poll_error", None)
+        block.update(online=st.get("online") or {}, messages=st.get("instrument_messages") or [],
+                     injection_status=(st.get("injection") or {}).get("status"),
+                     instrument_state=(st.get("instrument") or {}).get("run_state"))
+        state = st.get("state")
+        if state in ("not_queued", "ended"):             # seen twice before it is believed: the data may lag the queue
+            block["misses"] = int(block.get("misses", 0)) + 1
+            if block["misses"] >= 2:
+                block.update(state="failed", ended_at=now(),
+                             error="The sequence is not in the instrument's queue and its injection has not run."
+                             if state == "not_queued" else
+                             "The sequence ended on the instrument without its injection being finished.")
+        elif state in ("failed", "cancelled"):
+            msgs = st.get("run_messages") or []
+            said = "; ".join(str(m.get("message", "")) for m in msgs[-3:] if m.get("message"))
+            block.update(state=state, ended_at=now(), run_messages=msgs,
+                         error=("The run was stopped before it finished." if state == "cancelled" else
+                                "The run did not finish.") + (f" The data system says: {said}" if said else ""))
+        elif state in ("queued", "running", "uploading", "finished"):
+            block.update(state=state, misses=0)
+            if state == "running":
+                block.setdefault("running_since", now())
         c.save_pending(pend)
-        return pend
-    block.pop("poll_error", None)
-    block.update(checked_at=now(), online=st.get("online") or {}, messages=st.get("instrument_messages") or [],
-                 injection_status=(st.get("injection") or {}).get("status"),
-                 instrument_state=(st.get("instrument") or {}).get("run_state"))
-    state = st.get("state")
-    if state == "not_queued":
-        block["misses"] = int(block.get("misses", 0)) + 1
-        if block["misses"] >= 2:
-            block.update(state="failed", ended_at=now(),
-                         error="The sequence is not in the instrument's queue and its injection has not run.")
-    elif state in ("failed", "cancelled"):
-        msgs = st.get("run_messages") or []
-        said = "; ".join(str(m.get("message", "")) for m in msgs[-3:] if m.get("message"))
-        block.update(state=state, ended_at=now(), run_messages=msgs,
-                     error=("The run was stopped before it finished." if state == "cancelled" else
-                            "The run did not finish.") + (f" The data system says: {said}" if said else ""))
-    elif state == "finished":
-        block.update(state="finished", misses=0)
-        c.save_pending(pend)
-        return _collect(c, inst, cfg)
-    elif state in ("queued", "running", "uploading"):
-        block.update(state=state, misses=0)
-        if state == "running":
-            block.setdefault("running_since", now())
-    c.save_pending(pend)
-    return pend
+        if block["state"] != "finished":
+            return pend
+    return _collect(c, inst, cfg, name)
 
 
-def _collect(c: Campaign, inst: I.Instrument, cfg: dict[str, Any]) -> dict[str, Any]:
+def _collect(c: Campaign, inst: I.Instrument, cfg: dict[str, Any], name: str) -> Optional[dict[str, Any]]:
     """Fetch the finished run's trace and hand it to ``add_upload``, the same door a dropped file comes through."""
-    pend = c.pending()
-    block = pend["instrument"]
-    head = [f"Campaign\t{c.info().get('name') or c.slug}", f"Run\t{pend['run']}",
-            f"Method\t{M.describe(pend['method'])}"]
+    with _RUN_LOCK:
+        pend = c.pending()
+        if not _same_attempt(pend, name) or pend["instrument"].get("state") != "finished":
+            return pend
+        handle = dict(pend["instrument"])
+        head = [f"Campaign\t{c.info().get('name') or c.slug}", f"Run\t{pend['run']}",
+                f"Method\t{M.describe(pend['method'])}",
+                f"Pump programme\t{program_text(pend['method'], handle['program'])}"]
     fd, tmp = tempfile.mkstemp(suffix=".txt")
     os.close(fd)
     try:
-        info = inst.fetch(cfg, block, Path(tmp), head)
-        pend = add_upload(c, tmp, f"{block['sequence_name']}.txt", from_instrument=True)
-    except (I.InstrumentError, ValueError) as e:         # stays "finished": the next poll tries again
-        block.update(checked_at=now(), collect_error=str(e))
-        c.save_pending(pend)
-        return pend
+        try:
+            info, problem = inst.fetch(cfg, handle, Path(tmp), head), None
+        except I.InstrumentError as e:
+            info, problem = {}, str(e)
+        with _RUN_LOCK:
+            pend = c.pending()
+            if not _same_attempt(pend, name) or pend["instrument"].get("state") != "finished":
+                return pend
+            if problem is None:
+                try:
+                    pend = add_upload(c, tmp, f"{name}.txt", from_instrument=True)
+                except ValueError as e:                  # what came back is not a chromatogram
+                    problem = str(e)
+            block = pend["instrument"]
+            if problem is not None:                      # stays "finished": the next poll tries again
+                block.update(checked_at=now(), collect_error=problem)
+            else:
+                block.pop("collect_error", None)
+                block.update(state="collected", collected_at=now(), channel=info.get("channel"),
+                             points=info.get("points"))
+            c.save_pending(pend)
+            return pend
     finally:
         try:
             os.remove(tmp)
         except OSError:
             pass
-    block = pend["instrument"]
-    block.pop("collect_error", None)
-    block.update(state="collected", collected_at=now(), channel=info.get("channel"), points=info.get("points"))
-    c.save_pending(pend)
-    return pend
 
 
 def abort_run(c: Campaign, inst: I.Instrument) -> Optional[dict[str, Any]]:
     """Stop the run in flight on the instrument. The method stays in flight: send it again, upload, or discard."""
-    pend = c.pending()
-    if pend is None or not instrument_live(pend):
+    with _RUN_LOCK:
+        pend = c.pending()
+        if pend is None or pend.get("trace") or not instrument_live(pend):
+            return pend
+        block = pend["instrument"]
+        if not block.get("sequence_url"):
+            raise RuntimeError("The run is still being started. Try again in a few seconds.")
+        name, handle = block["sequence_name"], dict(block)
+    res = inst.abort(c.instrument(), handle)
+    with _RUN_LOCK:
+        pend = c.pending()
+        if not _same_attempt(pend, name):
+            return pend                                  # its trace was collected, or it was discarded, meanwhile
+        pend["instrument"].update(state="cancelled", ended_at=now(), abort=res,
+                                  error="Stopped from this app." + (" " + str(res["note"]) if res.get("note") else ""))
+        c.save_pending(pend)
         return pend
-    block = pend["instrument"]
-    if not block.get("sequence_url"):
-        raise RuntimeError("The run is still being started. Try again in a few seconds.")
-    res = inst.abort(c.instrument(), block)
-    block.update(state="cancelled", ended_at=now(), abort=res,
-                 error="Stopped from this app." + (" " + str(res["note"]) if res.get("note") else ""))
-    c.save_pending(pend)
-    return pend
+
+
+def detach_run(c: Campaign) -> Optional[dict[str, Any]]:
+    """Stop watching the run in flight WITHOUT touching the instrument.
+
+    For when the data system cannot be reached: the run, if there is one, carries
+    on there. The method stays in flight, so its export can be uploaded by hand.
+    Sending it to the instrument again needs the analyst to confirm that the
+    first attempt is not running.
+    """
+    with _RUN_LOCK:
+        pend = c.pending()
+        if pend is None or pend.get("trace") or not instrument_live(pend):
+            return pend
+        block = pend["instrument"]
+        if block.get("state") == "submitting" and str(c.root) in _SUBMITTING:
+            raise RuntimeError("The run is still being started. Try again in a few seconds.")
+        block.update(state="detached", ended_at=now(),
+                     error="This app stopped watching the run. Nothing was stopped on the instrument: if the "
+                           "sequence was running there, it still is.")
+        c.save_pending(pend)
+        return pend
 
 
 # ── read ────────────────────────────────────────────────────────────────────
@@ -491,10 +564,18 @@ def discard(c: Campaign, inst: Optional[I.Instrument] = None) -> None:
     pend = c.pending()
     if pend is None:
         return
-    if instrument_live(pend):
+    if instrument_live(pend) and not pend.get("trace"):
         if inst is None:
             raise RuntimeError("This run is on the instrument. Stop the run before discarding the method.")
         abort_run(c, inst)
+        pend = c.pending()
+        if pend is None:
+            return
+    made = [a for a in [*pend.get("instrument_attempts", []), pend.get("instrument") or {}] if a.get("sequence_url")]
+    if made:                                             # sequences now exist in the data system: say where they came from
+        c.note_event("run discarded after injection",
+                     f"run {pend['run']} ({M.describe(pend['method'])}): " +
+                     ", ".join(f"{a.get('sequence_name')} [{a.get('state')}]" for a in made))
     if pend.get("trace"):
         src = c.trace_path(pend["trace"])
         if src.exists():

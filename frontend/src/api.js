@@ -25,6 +25,6 @@ export async function runJob(path, body, onProgress) {
     const s = (await get(`/api/jobs/${job.id}`)).job
     if (onProgress) onProgress(`${s.progress || job.label} · ${Math.round((Date.now() - t0) / 1000)} s`)
     if (s.state === 'done') return s.result
-    if (s.state === 'error') throw new Error(String(s.error || 'failed').replace(/^(RuntimeError|ValueError): /, ''))
+    if (s.state === 'error') throw new Error(String(s.error || 'failed').replace(/^(RuntimeError|ValueError|InstrumentError): /, ''))
   }
 }
