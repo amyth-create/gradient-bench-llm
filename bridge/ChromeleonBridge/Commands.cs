@@ -108,12 +108,21 @@ namespace ChromeleonBridge
             return item;
         }
 
-        private static IInstrument FindInstrument(string spec)
+        /// <summary>Instrument access starts in the background: wait for it, briefly if it has not begun.</summary>
+        private static IInstrumentAccess Access()
         {
             var access = CmSdk.GetInstrumentAccess();
             for (int i = 0; i < 300 && access.Status == AccessStatus.Initializing; i++) Thread.Sleep(100);
+            for (int i = 0; i < 50 && access.Status == AccessStatus.Uninitialized; i++) Thread.Sleep(100);
+            for (int i = 0; i < 300 && access.Status == AccessStatus.Initializing; i++) Thread.Sleep(100);
             if (access.Status == AccessStatus.InitializationFailed)
                 throw new BridgeException("Chromeleon's instrument access did not initialise. Is the Chromeleon Instrument Controller service running?");
+            return access;
+        }
+
+        private static IInstrument FindInstrument(string spec)
+        {
+            var access = Access();
 
             IInstrument found;
             Uri uri;
@@ -153,11 +162,61 @@ namespace ChromeleonBridge
             return d;
         }
 
-        private static readonly SequenceQueueItemState[] Over =
+        /// <summary>No longer running. Not the same as harmless: Chromeleon can start a cancelled or failed sequence again.</summary>
+        private static readonly SequenceQueueItemState[] Ended =
         {
             SequenceQueueItemState.Finished, SequenceQueueItemState.Failed, SequenceQueueItemState.Cancelled,
             SequenceQueueItemState.DownloadFailed, SequenceQueueItemState.UploadFailed,
         };
+
+        /// <summary>The sequence is being run, or is the one the queue is about to run.</summary>
+        private static bool Active(ISequenceQueueItem it)
+        {
+            var st = it.RunState;
+            return it.IsRunning || st == SequenceQueueItemState.Running || st == SequenceQueueItemState.RunningWakeUp
+                   || st == SequenceQueueItemState.RunningSmartStartup || st == SequenceQueueItemState.PendingStartAfterDownload
+                   || st == SequenceQueueItemState.WaitingForStart || st == SequenceQueueItemState.Paused;
+        }
+
+        private static List<Uri> Uris(IEnumerable<string> texts)
+        {
+            var list = new List<Uri>();
+            foreach (var t in texts)
+            {
+                Uri u;
+                if (Uri.TryCreate(t, UriKind.Absolute, out u)) list.Add(u);
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Everything that must hold for this bridge to start the queue: nobody else has control, nothing is running, and
+        /// the queue holds nothing that a start would run except what is ours. Called before anything is created and again
+        /// immediately before control is taken, because minutes can pass in between.
+        /// </summary>
+        private static void Guard(IInstrument inst, Req req, List<Uri> mine, Uri ours)
+        {
+            var q = inst.QueueControl;
+            string holder = inst.UserWithControl;
+            if (!string.IsNullOrEmpty(holder) && !string.Equals(holder, CmSdk.Logon.LoggedOnUserName, StringComparison.OrdinalIgnoreCase)
+                && !req.Flag("take_control_from_others"))
+                throw new BridgeException("\"" + holder + "\" has control of the instrument. Ask them to release control in Chromeleon.");
+            if (inst.RunState != InstrumentRunState.Idle && inst.RunState != InstrumentRunState.MonitoringBaseline)
+                throw new BridgeException("the instrument is busy (" + inst.RunState + ").");
+            if (q.QueueState != SequenceQueueState.Idle)
+                throw new BridgeException("the instrument's queue is " + q.QueueState.ToString().ToLowerInvariant() + ".");
+            var waiting = new List<string>();
+            foreach (var it in q.QueueItems.ToList())
+            {
+                if (it.RunState == SequenceQueueItemState.Finished) continue;
+                if (ours != null && SameUri(it.SequenceUri, ours)) continue;
+                if (Ended.Contains(it.RunState) && mine.Any(u => SameUri(it.SequenceUri, u))) continue;   // ours from earlier: removed before the start
+                waiting.Add((it.SequenceUri == null ? "?" : it.SequenceUri.AbsoluteUri) + " (" + it.RunState + ")");
+            }
+            if (waiting.Count > 0)
+                throw new BridgeException("other sequences are in the instrument's queue, and starting the queue could run them. "
+                                          + "Clear the queue in Chromeleon first.", waiting);
+        }
 
         private static Dictionary<string, object> QueueState(IInstrument inst)
         {
@@ -167,7 +226,8 @@ namespace ChromeleonBridge
                 items.Add(new Dictionary<string, object>
                 {
                     { "sequence_url", it.SequenceUri == null ? null : it.SequenceUri.AbsoluteUri }, { "state", it.RunState.ToString() },
-                    { "running", it.IsRunning }, { "over", Over.Contains(it.RunState) },
+                    { "running", it.IsRunning }, { "over", it.RunState == SequenceQueueItemState.Finished },
+                    { "ended", Ended.Contains(it.RunState) },
                 });
             return new Dictionary<string, object>
             {
@@ -204,8 +264,7 @@ namespace ChromeleonBridge
                 { "chromeleon_bin", CmSdkScope.GetChromeleonBinPath() }, { "bitness", IntPtr.Size * 8 },
                 { "sdk", typeof(CmSdk).Assembly.GetName().Version.ToString() },
             };
-            var access = CmSdk.GetInstrumentAccess();
-            for (int i = 0; i < 300 && access.Status == AccessStatus.Initializing; i++) Thread.Sleep(100);
+            var access = Access();
             var instruments = new List<object>();
             foreach (var inst in access.Instruments)
             {
@@ -289,28 +348,14 @@ namespace ChromeleonBridge
         private static Dictionary<string, object> Submit(Req req)
         {
             var factory = CmSdk.GetItemFactory();
-            var logon = CmSdk.Logon;
             bool start = req.Flag("start", true);
             var inst = FindInstrument(req.Need("instrument"));
             EnsureConnected(inst);
             var q = inst.QueueControl;
 
-            // The guards come before anything is created.
-            if (start)
-            {
-                string holder = inst.UserWithControl;
-                if (!string.IsNullOrEmpty(holder) && !string.Equals(holder, logon.LoggedOnUserName, StringComparison.OrdinalIgnoreCase)
-                    && !req.Flag("take_control_from_others"))
-                    throw new BridgeException("\"" + holder + "\" has control of the instrument. Nothing was queued; ask them to release control in Chromeleon.");
-                if (inst.RunState != InstrumentRunState.Idle && inst.RunState != InstrumentRunState.MonitoringBaseline)
-                    throw new BridgeException("the instrument is busy (" + inst.RunState + "). Nothing was queued.");
-                if (q.QueueState != SequenceQueueState.Idle)
-                    throw new BridgeException("the instrument's queue is " + q.QueueState.ToString().ToLowerInvariant() + ". Nothing was queued.");
-                var waiting = q.QueueItems.Where(it => !Over.Contains(it.RunState)).Select(it => it.SequenceUri == null ? "?" : it.SequenceUri.AbsoluteUri).ToList();
-                if (waiting.Count > 0)
-                    throw new BridgeException("other sequences are waiting in the instrument's queue, and starting the queue would run them. "
-                                              + "Nothing was queued; clear the queue in Chromeleon first.", waiting);
-            }
+            // The guards come before anything is created. Nothing exists yet, so a refusal here leaves no trace.
+            var mine = Uris(req.Strs("mine"));           // sequences this campaign queued earlier
+            if (start) Guard(inst, req, mine, null);
 
             var symbols = req.Obj("symbols");
             var plan = new MethodEditor.Plan
@@ -381,10 +426,41 @@ namespace ChromeleonBridge
             res["started"] = false;
             if (!start) return res;
 
+            // Creating and editing took time. Look again, right before control is taken (TakeControl forces it from another user).
+            try { Guard(inst, req, mine, null); }
+            catch (BridgeException e)
+            {
+                res["ok"] = false;
+                res["kind"] = "busy";
+                res["error"] = "The instrument was taken while the sequence was being prepared: " + e.Message + " The sequence was created but is not queued.";
+                if (e.Details.Count > 0) res["details"] = e.Details;
+                return res;
+            }
+
             try
             {
                 inst.TakeControl();
+                // Our own cancelled or failed sequences from earlier runs must not be started again by this start.
+                for (int i = q.QueueItems.Count - 1; i >= 0; i--)
+                {
+                    var it = q.QueueItems[i];
+                    if (!it.IsRunning && Ended.Contains(it.RunState) && mine.Any(u => SameUri(it.SequenceUri, u)))
+                    {
+                        try { q.RemoveItem(i); }
+                        catch (Exception e) { warnings.Add("an earlier sequence could not be taken off the queue: " + e.Message); }
+                    }
+                }
                 q.AddItem(seq.Url);
+                try { Guard(inst, req, new List<Uri>(), seq.Url); }      // nothing but ours (and finished ones) may be in the queue now
+                catch (BridgeException e)
+                {
+                    RemoveFromQueue(q, seq.Url);
+                    res["ok"] = false;
+                    res["kind"] = "busy";
+                    res["error"] = "The queue changed while the sequence was being added: " + e.Message + " The sequence was created but is not queued.";
+                    if (e.Details.Count > 0) res["details"] = e.Details;
+                    return res;
+                }
                 var ready = req.Flag("force") ? q.ForceQueueStart() : q.CheckAndStartQueue();
                 res["ready_check"] = ReadyItems(ready);
                 res["started"] = ready != null && ready.StartedSequenceQueue;
@@ -393,7 +469,8 @@ namespace ChromeleonBridge
                     RemoveFromQueue(q, seq.Url);
                     res["ok"] = false;
                     res["kind"] = "ready_check";
-                    res["error"] = "Chromeleon's ready check did not let the queue start. The sequence was created but is not queued.";
+                    res["error"] = "Chromeleon's ready check did not let the queue start (it does not start on a warning either). "
+                                   + "The sequence was created but is not queued.";
                     res["details"] = ReadyErrors(ready, AuditLevel.Warning);
                 }
             }
@@ -426,28 +503,26 @@ namespace ChromeleonBridge
         private static Dictionary<string, object> Status(Req req)
         {
             var res = new Dictionary<string, object>();
-            var seq = Item<ISequence>(req.Need("sequence_url"), "sequence");
-            var inj = seq.Injections.FirstOrDefault();
-            if (inj == null) throw new BridgeException("the sequence holds no injection");
-            var injStatus = inj.Status;
-            var injection = new Dictionary<string, object>
-            {
-                { "name", inj.Name }, { "url", inj.Url.AbsoluteUri }, { "status", injStatus.ToString() },
-                { "inject_time", inj.InjectTime.HasValue ? (object)inj.InjectTime.Value : null },
-            };
-            try { injection["channels"] = inj.Signals.Select(s => s.Name).ToList(); }
-            catch (Exception) { injection["channels"] = new List<string>(); }
-            res["injection"] = injection;
+            var sequenceUri = ToUri(req.Need("sequence_url"), "sequence");
 
-            ISequenceQueueItem item = null;
+            // The queue is asked FIRST and the injection LAST. Connecting takes seconds; read the other way round, a run
+            // that finishes in between shows a finished queue item beside a stale "running" injection.
+            bool queued = false, itemActive = false;
+            var itemState = SequenceQueueItemState.Pending;
             if (req.Has("instrument"))
             {
                 var inst = FindInstrument(req.Str("instrument"));
                 EnsureConnected(inst);
                 res["instrument"] = InstrumentState(inst);
                 res["queue"] = QueueState(inst);
-                item = inst.QueueControl.QueueItems.FirstOrDefault(it => SameUri(it.SequenceUri, seq.Url));
-                if (item != null) res["queue_item_state"] = item.RunState.ToString();
+                var item = inst.QueueControl.QueueItems.ToList().FirstOrDefault(it => SameUri(it.SequenceUri, sequenceUri));
+                if (item != null)
+                {
+                    queued = true;
+                    itemState = item.RunState;
+                    itemActive = Active(item);
+                    res["queue_item_state"] = itemState.ToString();
+                }
 
                 var online = new Dictionary<string, object>();
                 foreach (var path in req.Strs("watch"))
@@ -468,18 +543,39 @@ namespace ChromeleonBridge
                 catch (Exception) { /* the online audit trail is a convenience */ }
             }
 
+            var seq = Item<ISequence>(req.Need("sequence_url"), "sequence");
+            var inj = seq.Injections.FirstOrDefault();
+            if (inj == null) throw new BridgeException("the sequence holds no injection");
+            var injStatus = inj.Status;
+            if (queued && itemState == SequenceQueueItemState.Finished && injStatus != InjectionStatus.Finished)
+            {
+                try                                       // the queue says done: make sure the injection is read fresh
+                {
+                    seq.Reload();
+                    inj = seq.Injections.FirstOrDefault() ?? inj;
+                    injStatus = inj.Status;
+                }
+                catch (Exception) { /* judged on what was read */ }
+            }
+            var injection = new Dictionary<string, object>
+            {
+                { "name", inj.Name }, { "url", inj.Url.AbsoluteUri }, { "status", injStatus.ToString() },
+                { "inject_time", inj.InjectTime.HasValue ? (object)inj.InjectTime.Value : null },
+            };
+            try { injection["channels"] = inj.Signals.Select(s => s.Name).ToList(); }
+            catch (Exception) { injection["channels"] = new List<string>(); }
+            res["injection"] = injection;
+
             string state;
-            if (injStatus == InjectionStatus.Interrupted) state = "failed";
-            else if (item != null && (item.RunState == SequenceQueueItemState.Failed || item.RunState == SequenceQueueItemState.DownloadFailed
-                                      || item.RunState == SequenceQueueItemState.UploadFailed)) state = "failed";
-            else if (item != null && item.RunState == SequenceQueueItemState.Cancelled) state = "cancelled";
-            else if (item != null && item.RunState == SequenceQueueItemState.Uploading) state = "uploading";
+            if (queued && itemState == SequenceQueueItemState.Cancelled) state = "cancelled";                 // stopped by a user
+            else if (queued && (itemState == SequenceQueueItemState.Failed || itemState == SequenceQueueItemState.DownloadFailed
+                                || itemState == SequenceQueueItemState.UploadFailed)) state = "failed";
+            else if (queued && itemState == SequenceQueueItemState.Uploading) state = "uploading";
             else if (injStatus == InjectionStatus.Finished) state = "finished";
-            else if (item != null && item.RunState == SequenceQueueItemState.Finished) state = "failed";      // the sequence ended without the injection
-            else if (injStatus == InjectionStatus.Running || injStatus == InjectionStatus.Preparing) state = "running";
-            else if (item != null && (item.IsRunning || item.RunState == SequenceQueueItemState.Running || item.RunState == SequenceQueueItemState.RunningWakeUp
-                                      || item.RunState == SequenceQueueItemState.RunningSmartStartup)) state = "running";
-            else if (item != null) state = "queued";
+            else if (queued && itemState == SequenceQueueItemState.Finished) state = "ended";                 // believed on the second look
+            else if (injStatus == InjectionStatus.Interrupted && !itemActive) state = "failed";
+            else if (injStatus == InjectionStatus.Running || injStatus == InjectionStatus.Preparing || itemActive) state = "running";
+            else if (queued) state = "queued";
             else state = "not_queued";
             res["state"] = state;
 
@@ -524,7 +620,7 @@ namespace ChromeleonBridge
             if (wanted != null)
             {
                 signal = signals.FirstOrDefault(s => string.Equals(s.Name, wanted, StringComparison.OrdinalIgnoreCase)
-                                                     || string.Equals(s.Metadata.ChannelName, wanted, StringComparison.OrdinalIgnoreCase));
+                                                     || (s.Metadata != null && string.Equals(s.Metadata.ChannelName, wanted, StringComparison.OrdinalIgnoreCase)));
                 if (signal == null)
                 {
                     var e = new BridgeException("the injection has no channel \"" + wanted + "\".", names);
@@ -541,8 +637,10 @@ namespace ChromeleonBridge
             }
 
             var meta = signal.Metadata;
-            string timeUnit = meta.TimeAxis == null ? "min" : (meta.TimeAxis.Unit ?? "min").Trim();
-            string signalUnit = meta.SignalAxis == null ? "" : (meta.SignalAxis.Unit ?? "").Trim();
+            string timeUnit = meta == null || meta.TimeAxis == null ? "min" : (meta.TimeAxis.Unit ?? "min").Trim();
+            string signalUnit = meta == null || meta.SignalAxis == null ? "" : (meta.SignalAxis.Unit ?? "").Trim();
+            string channelName = meta == null || string.IsNullOrEmpty(meta.ChannelName) ? signal.Name : meta.ChannelName;
+            string detector = meta == null ? null : meta.DetectorDevice;
             double scale = 1.0;
             string tu = timeUnit.ToLowerInvariant();
             if (tu == "s" || tu == "sec" || tu == "seconds") { scale = 1.0 / 60.0; timeUnit = "min"; }
@@ -550,7 +648,7 @@ namespace ChromeleonBridge
 
             string outPath = req.Need("out");
             var inv = CultureInfo.InvariantCulture;
-            int count = 0;
+            int count = 0, skipped = 0;
             double first = double.NaN, last = double.NaN, lo = double.PositiveInfinity, hi = double.NegativeInfinity;
             using (var w = new StreamWriter(outPath, false, new UTF8Encoding(false)))
             {
@@ -560,8 +658,8 @@ namespace ChromeleonBridge
                 w.WriteLine("Injection\t" + inj.Name);
                 if (inj.InjectTime.HasValue) w.WriteLine("Injected\t" + inj.InjectTime.Value.ToString("o", inv));
                 w.WriteLine("Instrument method\t" + inj.InstrumentMethodName.Value);
-                w.WriteLine("Channel\t" + (string.IsNullOrEmpty(meta.ChannelName) ? signal.Name : meta.ChannelName));
-                if (!string.IsNullOrEmpty(meta.DetectorDevice)) w.WriteLine("Detector\t" + meta.DetectorDevice);
+                w.WriteLine("Channel\t" + channelName);
+                if (!string.IsNullOrEmpty(detector)) w.WriteLine("Detector\t" + detector);
                 foreach (var line in req.Strs("header"))
                     w.WriteLine(line.Replace("\r", " ").Replace("\n", " "));
                 w.WriteLine("Time unit\t" + timeUnit);
@@ -571,6 +669,7 @@ namespace ChromeleonBridge
                 foreach (var p in signal.DataPoints)
                 {
                     double x = p.X * scale, y = p.Y;
+                    if (double.IsNaN(x) || double.IsInfinity(x) || double.IsNaN(y) || double.IsInfinity(y)) { skipped++; continue; }
                     w.Write(x.ToString("0.000000", inv));
                     w.Write('\t');
                     w.WriteLine(y.ToString("0.000000", inv));
@@ -591,6 +690,7 @@ namespace ChromeleonBridge
                 { "out", outPath }, { "channel", signal.Name }, { "channels", names }, { "points", count },
                 { "t_start_min", first }, { "t_end_min", last }, { "y_min", lo }, { "y_max", hi },
                 { "time_unit", timeUnit }, { "signal_unit", signalUnit }, { "injection_status", inj.Status.ToString() },
+                { "skipped_points", skipped },
             };
         }
 
@@ -603,25 +703,53 @@ namespace ChromeleonBridge
             var q = inst.QueueControl;
             var res = new Dictionary<string, object> { { "stopped", false }, { "removed", 0 } };
 
-            var item = q.QueueItems.FirstOrDefault(it => SameUri(it.SequenceUri, sequence));
+            var item = q.QueueItems.ToList().FirstOrDefault(it => SameUri(it.SequenceUri, sequence));
             if (item == null)
             {
-                res["note"] = "the sequence is not in the instrument's queue";
+                // Not in the queue. That is only "nothing to stop" if its injection is not running either.
+                ISequence seq;
+                if (CmSdk.GetItemFactory().TryGetItem(sequence, out seq) && seq != null)
+                {
+                    var inj = seq.Injections.FirstOrDefault();
+                    if (inj != null && (inj.Status == InjectionStatus.Running || inj.Status == InjectionStatus.Preparing))
+                        throw new BridgeException("the sequence is not in the instrument's queue as this program sees it, but its injection is "
+                                                  + inj.Status.ToString().ToLowerInvariant() + ". Nothing was stopped; stop it in Chromeleon.");
+                }
+                res["note"] = "the sequence was not in the instrument's queue";
                 return res;
             }
-            // Only a queue that is running THIS sequence is stopped. Anyone else's run is left alone.
-            if (item.IsRunning)
+
+            if (!Ended.Contains(item.RunState))
             {
-                StopOption option = (req.Str("option", "immediately").ToLowerInvariant() == "after_injection") ? StopOption.AfterInjection : StopOption.Immediately;
+                // Stopping it, or taking it off the queue, needs control, and TakeControl would force it from another user.
+                string holder = inst.UserWithControl;
+                if (!string.IsNullOrEmpty(holder) && !string.Equals(holder, CmSdk.Logon.LoggedOnUserName, StringComparison.OrdinalIgnoreCase)
+                    && !req.Flag("take_control_from_others"))
+                    throw new BridgeException("\"" + holder + "\" has control of the instrument, so the run was not stopped from here. "
+                                              + "Stop it in Chromeleon, or ask them to release control.");
                 inst.TakeControl();
-                q.StopQueue(option);
-                res["stopped"] = true;
-                res["option"] = option.ToString();
-                for (int i = 0; i < 100 && q.QueueState != SequenceQueueState.Idle && option == StopOption.Immediately; i++) Thread.Sleep(200);
+                // Only THIS sequence is stopped, and only when it is the one the queue is running or about to run.
+                if (Active(item))
+                {
+                    StopOption option = (req.Str("option", "immediately").ToLowerInvariant() == "after_injection") ? StopOption.AfterInjection : StopOption.Immediately;
+                    q.StopQueue(option);
+                    res["stopped"] = true;
+                    res["option"] = option.ToString();
+                    for (int i = 0; i < 100 && q.QueueState != SequenceQueueState.Idle && option == StopOption.Immediately; i++) Thread.Sleep(200);
+                }
             }
+
+            string removeProblem = null;
             try { res["removed"] = RemoveFromQueue(q, sequence); }
-            catch (Exception e) { res["note"] = "the sequence could not be taken off the queue: " + e.Message; }
+            catch (Exception e) { removeProblem = e.Message; }
             res["queue"] = QueueState(inst);
+
+            // Believe it only when the queue shows it: the sequence is gone, or it is there and has ended.
+            var left = q.QueueItems.ToList().FirstOrDefault(it => SameUri(it.SequenceUri, sequence));
+            if (left != null && !Ended.Contains(left.RunState))
+                throw new BridgeException("the sequence is still in the instrument's queue (" + left.RunState + ") and could run. "
+                                          + "Stop it and remove it in Chromeleon." + (removeProblem == null ? "" : " " + removeProblem));
+            if (left != null) res["note"] = "the sequence has ended but could not be taken off the queue" + (removeProblem == null ? "" : ": " + removeProblem);
             return res;
         }
     }

@@ -33,13 +33,14 @@ export function InstrumentRun({ st, reload, setTab }) {
   const [armed, setArmed] = useState(false)
   const [looked, setLooked] = useState(false)
   const [stopping, setStopping] = useState(false)
+  const [leaving, setLeaving] = useState(false)
   const [, tick] = useState(0)
   const p = st.pending, inst = st.instrument
   const block = p.instrument
   const live = p.step === 'running'
   const polling = useRef(false)
 
-  useEffect(() => { setArmed(false); setLooked(false); setStopping(false) }, [p.run, block?.state])
+  useEffect(() => { setArmed(false); setLooked(false); setStopping(false); setLeaving(false) }, [p.run, block?.state])
   useEffect(() => {
     if (!live) return undefined
     const ask = () => {
@@ -56,6 +57,7 @@ export function InstrumentRun({ st, reload, setTab }) {
   const inject = () => run('sending the method to the instrument',
     (prog) => runJob('/api/instrument/submit', { run: p.run, approved: true, confirm_unknown: looked }, prog).then(reload)).catch(() => reload())
   const stop = () => run('stopping the run', () => post('/api/instrument/abort').then(reload)).catch(() => reload())
+  const detach = () => run('letting go of the run', () => post('/api/instrument/detach').then(reload)).catch(() => reload())
 
   const total = p.program ? p.program[p.program.length - 1].time_min : null
   const nGradient = p.method.gradient.length
@@ -82,11 +84,19 @@ export function InstrumentRun({ st, reload, setTab }) {
         {block.poll_error && <Banner kind="WATCH" eyebrow="no answer" title="The data system could not be asked about the run" className="mt2"><p>{block.poll_error}</p><p className="muted mt2">The run itself is not affected. The app keeps asking.</p></Banner>}
         {block.collect_error && <Banner kind="WATCH" eyebrow="trace" title="The run finished, but its trace could not be collected yet" className="mt2"><p>{block.collect_error}</p><p className="muted mt2">Fix the setting on the Setup tab and the app collects it on the next try, or stop watching and upload the export yourself.</p></Banner>}
         <div className="row mt3">
-          {!stopping && <button className="ghost sm" disabled={!!busy || !block.sequence_url} onClick={() => setStopping(true)}><Icon name="x" />Stop this run…</button>}
+          {!stopping && !leaving && <>
+            <button className="ghost sm" disabled={!!busy || !block.sequence_url} onClick={() => setStopping(true)}><Icon name="x" />{block.state === 'finished' ? 'Stop waiting for this trace…' : 'Stop this run…'}</button>
+            {(block.poll_error || block.collect_error || block.state === 'unknown' || err) && <button className="ghost sm" disabled={!!busy} onClick={() => setLeaving(true)}>Stop watching, leave the instrument alone…</button>}
+          </>}
           {stopping && <>
-            <button className="sm" disabled={!!busy} onClick={stop}>Stop the run on the instrument now</button>
-            <button className="ghost sm" onClick={() => setStopping(false)}>Keep it running</button>
-            <span className="muted small">Stops the pump programme and data acquisition for this sequence only. The method stays here.</span>
+            <button className="sm" disabled={!!busy} onClick={stop}>{block.state === 'finished' ? 'Stop waiting now' : 'Stop the run on the instrument now'}</button>
+            <button className="ghost sm" onClick={() => setStopping(false)}>{block.state === 'finished' ? 'Keep waiting' : 'Keep it running'}</button>
+            <span className="muted small">{block.state === 'finished' ? 'The run has ended. The method stays here and you can upload its export yourself.' : 'Stops the pump programme and data acquisition for this sequence only. The method stays here.'}</span>
+          </>}
+          {leaving && <>
+            <button className="sm" disabled={!!busy} onClick={detach}>Stop watching now</button>
+            <button className="ghost sm" onClick={() => setLeaving(false)}>Keep watching</button>
+            <span className="muted small">Nothing is sent to the instrument: a run that is on there carries on. Use this when the data system cannot be reached, then upload the export yourself.</span>
           </>}
           <Busy label={busy} />
         </div>
@@ -95,14 +105,15 @@ export function InstrumentRun({ st, reload, setTab }) {
     )
   }
 
-  const ended = block && ['failed', 'cancelled', 'unknown'].includes(block.state)
+  const ended = block && ['failed', 'cancelled', 'unknown', 'detached'].includes(block.state)
+  const unsure = block && ['unknown', 'detached'].includes(block.state)
   return (
     <div className="detail">
       {ended && (
-        <Banner kind={block.state === 'unknown' ? 'HALT' : 'WATCH'} eyebrow={block.state === 'unknown' ? 'not known' : block.state === 'cancelled' ? 'stopped' : 'did not run'}
-                title={block.state === 'unknown' ? 'It is not known whether the last attempt started' : block.state === 'cancelled' ? 'The last attempt was stopped' : 'The last attempt did not finish'} className="mb4">
+        <Banner kind={unsure ? 'HALT' : 'WATCH'} eyebrow={block.state === 'detached' ? 'not watched' : unsure ? 'not known' : block.state === 'cancelled' ? 'stopped' : 'did not run'}
+                title={block.state === 'detached' ? 'The app stopped watching the last attempt' : unsure ? 'It is not known whether the last attempt started' : block.state === 'cancelled' ? 'The last attempt was stopped' : 'The last attempt did not finish'} className="mb4">
           <p>{block.error}</p>
-          {block.state === 'unknown' && (
+          {unsure && (
             <label className="row mt2" style={{ gap: 8 }}>
               <input type="checkbox" checked={looked} onChange={(e) => setLooked(e.target.checked)} />
               <span>I looked at the instrument’s queue in Chromeleon: sequence <b className="mono">{block.sequence_name}</b> is not queued and is not running.</span>
@@ -128,7 +139,7 @@ export function InstrumentRun({ st, reload, setTab }) {
             </dl>
           </div>
           <div className="row mt3">
-            {!armed && <button className="primary" disabled={!!busy || (block?.state === 'unknown' && !looked)} onClick={() => setArmed(true)}><Icon name="flask" />Send run {p.run} to the instrument…</button>}
+            {!armed && <button className="primary" disabled={!!busy || (unsure && !looked)} onClick={() => setArmed(true)}><Icon name="flask" />Send run {p.run} to the instrument…</button>}
             {armed && <>
               <button className="primary lg" disabled={!!busy} onClick={inject}><Icon name="check" />Inject run {p.run} now</button>
               <button className="ghost" disabled={!!busy} onClick={() => setArmed(false)}>Not yet</button>

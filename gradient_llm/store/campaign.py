@@ -162,6 +162,12 @@ class Campaign:
     def _event(self, m: dict[str, Any], event: str, detail: str) -> None:
         m.setdefault("history", []).append({"when": now(), "event": event, "detail": detail})
 
+    def note_event(self, event: str, detail: str) -> None:
+        """Put something on the campaign's history that no other write records."""
+        m = self.meta()
+        self._event(m, event, detail)
+        write_json(self.meta_path, m)
+
     def save_pending(self, pend: Optional[dict[str, Any]]) -> None:
         if pend is None:
             self.state_path.unlink(missing_ok=True)
@@ -250,7 +256,7 @@ class Campaign:
         if not changed:
             return old
         pend = self.pending()
-        if pend is not None and (pend.get("instrument") or {}).get("state") in I.LIVE:
+        if pend is not None and not pend.get("trace") and I.is_live(pend.get("instrument")):
             raise RuntimeError("A run is on the instrument. Its settings can be changed once that run has ended.")
         material = sorted(set(changed) & I.MATERIAL)
         if material and self.runs() and not reason.strip():

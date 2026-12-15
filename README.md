@@ -106,7 +106,7 @@ python -m pytest gradient_llm/tests -q
 python -m gradient_llm.api.app
 ```
 
-The first prints a last line starting with `OK`, the second ends in `93 passed`. The third
+The first prints a last line starting with `OK`, the second ends in `103 passed`. The third
 prints the address to open in a browser on the same PC, **http://127.0.0.1:5052**, and
 keeps running; stop it with Ctrl+C.
 
@@ -355,19 +355,22 @@ What holds, whatever the model proposes:
 | Only a method inside the campaign's limits is injected; the gate is run again right before the instrument | `loop.submit_run` |
 | One injection per approval, of the run the page was showing | `/api/instrument/submit` needs `approved` and the run number |
 | What is about to be injected is written to `state.json` before Chromeleon is asked | `loop.submit_run` |
-| Chromeleon's ready check decides whether the queue starts; it is never forced | `Commands.Submit` |
-| Nobody else's control, queue or sequence is touched | `Commands.Submit`, `Commands.Abort` |
+| Chromeleon's ready check decides whether the queue starts; it is never forced (a warning stops it too) | `Commands.Submit` |
+| Nobody else's control, queue or sequence is touched; this is checked again right before control is taken | `Commands.Guard`, `Commands.Abort` |
+| "Stopped" is only said when the queue shows the sequence gone or ended | `Commands.Abort` |
 | A run in flight is stopped before its method can be discarded | `loop.discard` |
 | If the bridge does not answer, the app says it does not know, and asks you to look before sending again | state `unknown` |
-| The file drop always works, so a lost connection never blocks a campaign | `loop.add_upload` |
+| A lost connection never blocks a campaign: **Stop watching** lets go of the run without touching the instrument, and the file drop takes the export | `loop.detach_run`, `loop.add_upload` |
+| A poll, a stop and a start cannot overwrite each other's view of the run | `loop._RUN_LOCK` |
 
 A run survives closing the app: Chromeleon owns it, and the sequence URL is in `state.json`.
 The page asks about it every 15 s while it is open and collects the trace when the
 injection is finished. A recorded run keeps how it was injected (`instrument` in
 `runs.json`: sequence, programme, times).
 
-Tell the model about the wash and the re-equilibration in *Fixed parts of the method*; the
-trace it reads runs to the end of the wash.
+A collected export carries the whole pump programme in its header, the wash marked, so the
+model knows where the gradient ends and the wash begins. Tell it about the re-equilibration
+and anything else the template fixes in *Fixed parts of the method*.
 
 **Not yet run on an instrument.** The bridge compiles against the Chromeleon 7.2.10 SDK and
 the Python side is tested against a simulated instrument and a stand-in for the bridge, but
@@ -444,7 +447,7 @@ gradient_llm/
   jobs.py            background threads the page polls
   api/app.py         Flask routes, a thin translation over loop and store
   scripts/           check_llm.py, benchmark.py, build_benchmark.py (rebuilds benchmark/data)
-  tests/             93 tests, all offline (test_instrument.py: programme, settings, loop with an instrument, bridge client)
+  tests/             103 tests, all offline (test_instrument.py: programme, settings, loop with an instrument, bridge client)
 bridge/ChromeleonBridge/    the C# program that talks to the Chromeleon SDK (Windows, built on the bench PC)
 frontend/            React source (Vite); the design system is Gradient Bench's
 ```
@@ -452,7 +455,7 @@ frontend/            React source (Vite); the design system is Gradient Bench's
 ## Tests
 
 ```bash
-python -m pytest gradient_llm/tests -q                 # 93 passed
+python -m pytest gradient_llm/tests -q                 # 103 passed
 ```
 
 No test calls a deployment or an instrument. A scripted stand-in sits behind the seam the

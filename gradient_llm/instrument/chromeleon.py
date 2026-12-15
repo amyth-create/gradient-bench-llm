@@ -139,6 +139,8 @@ class Chromeleon:
             "symbols": {"pct_b": cfg["pct_b_path"], "temperature": cfg["temperature_path"]},
             "program": [{"time_min": n["time_min"], "pct_b": n["pct_b"]} for n in job["program"]],
             "temperature_c": job["temperature_c"], "injection": injection, "start": True,
+            # Sequences this campaign queued before: the bridge takes its own ended ones off the queue, nobody else's.
+            "mine": [str(u) for u in job.get("earlier_sequences", [])],
         }
         if cfg.get("processing_method"):
             req["processing_method"] = cfg["processing_method"]

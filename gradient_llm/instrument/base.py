@@ -51,7 +51,18 @@ LABELS = {"instrument": "the instrument", "template_method": "the template instr
 
 #: A run in one of these states is on the instrument: nothing else may be injected or uploaded for it.
 LIVE = ("submitting", "queued", "running", "uploading", "finished")
-STATES = LIVE + ("collected", "failed", "cancelled", "unknown")
+#: The app does not know whether the run is on the instrument: the analyst has to look before it is sent again.
+UNSURE = ("unknown", "detached")
+STATES = LIVE + UNSURE + ("collected", "failed", "cancelled")
+
+
+def is_live(block: Optional[Mapping[str, Any]]) -> bool:
+    """True while a run is, or may be, on the instrument and this app is still watching it.
+
+    ``unknown`` with a sequence URL counts: the sequence exists and can be asked about.
+    """
+    block = block or {}
+    return block.get("state") in LIVE or (block.get("state") == "unknown" and bool(block.get("sequence_url")))
 
 
 class InstrumentError(RuntimeError):
@@ -208,7 +219,7 @@ def report(cfg: Mapping[str, Any], pre: Mapping[str, Any]) -> dict[str, Any]:
         b_path, t_path = str(cfg.get("pct_b_path") or ""), str(cfg.get("temperature_path") or "")
         nodes = []
         for ts in (run or {}).get("time_steps") or []:
-            for st in _walk(ts.get("steps") or []):
+            for st in ts.get("steps") or []:            # top level only: that is where the bridge rewrites the timetable
                 if b_path and st.get("path") == b_path:
                     nodes.append({"time_min": ts.get("time_min"), "pct_b": _leading_number(st.get("value")),
                                   "value": st.get("value")})
