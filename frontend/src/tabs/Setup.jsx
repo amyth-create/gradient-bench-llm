@@ -6,6 +6,7 @@ import { Banner, Busy, Err, Field, Light, Skeleton } from '../components/ui.jsx'
 import { INFO_FIELDS } from './Campaign.jsx'
 import { modelLamp } from '../App.jsx'
 import { InstrumentSetup } from '../components/Instrument.jsx'
+import Benchmark from '../components/Benchmark.jsx'
 
 function Model({ llm, settings, onSaved }) {
   const { busy, err, run } = useAsync()
@@ -107,6 +108,7 @@ export default function Setup({ st, reload }) {
         <div><h1>Setup</h1><p className="sub mb0">{d.info.name} · created {String(d.created_at).slice(0, 10)} · <span className="mono" style={{ fontSize: 12 }}>{d.folder}</span></p></div>
       </div>
       <Model llm={st.llm} settings={d.settings} onSaved={saved} />
+      <Benchmark llm={st.llm} campaign={d.folder} dep={`${st.llm?.deployment}|${JSON.stringify(d.settings)}`} onDone={saved} />
       <InstrumentSetup st={st} onSaved={saved} />
       <Facts d={d} onSaved={saved} />
       <div className="card">

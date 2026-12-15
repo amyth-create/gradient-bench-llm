@@ -5,6 +5,7 @@ import Icon from '../components/Icon.jsx'
 import Chromatogram, { Legend } from '../components/Chromatogram.jsx'
 import MethodForm, { blankMethod, methodErrors } from '../components/MethodForm.jsx'
 import { InstrumentRun } from '../components/Instrument.jsx'
+import Benchmark from '../components/Benchmark.jsx'
 import { Banner, Busy, Err, Tag, Meter, GradientTable, GradientPlot, Tile, Segmented, Disclose, BudgetActions, VERDICT_WORD } from '../components/ui.jsx'
 
 /* What the model said it saw, as numbers the analyst can check against the picture. */
@@ -119,6 +120,11 @@ export default function Run({ st, reload, setTab }) {
             : recorded.run.verdict === 'better' ? `It is the new best run, ahead of run ${recorded.run.compared_to}.`
             : `Run ${recorded.best} stays the best run.`} The method, the trace and the reading are in the campaign folder.</p>
         </Banner>
+      )}
+
+      {/* before the first method: what can be expected of the deployment */}
+      {c.n_runs === 0 && !p && !blocked && (
+        <Benchmark variant="step" llm={llm} campaign={c.root} dep={`${llm?.deployment}|${JSON.stringify(st.settings)}`} />
       )}
 
       {/* step 1 */}

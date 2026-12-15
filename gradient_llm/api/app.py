@@ -25,6 +25,7 @@ from .. import instrument as I
 from .. import loop as L
 from ..core import llm as LLM
 from ..core import method as M
+from ..benchmark import bench as B
 from ..core import trace as T
 from ..instrument import chromeleon as CM
 from ..store import campaign as C
@@ -157,6 +158,59 @@ def create_app(demo: bool = False) -> Flask:
                 return {"ok": True, "demo": True, "deployment": "offline demo"}
             return LLM.check_connection()
         return ok({"job": jobs.submit("Checking the connection", _work).as_dict()})
+
+    # ── the deployment benchmark ────────────────────────────────────────
+    def bench_context() -> dict[str, Any]:
+        """Who would be benchmarked right now, and how: the open campaign's prompt and settings, else the defaults."""
+        c = app.config["OPEN"]["campaign"]
+        st = llm_status()
+        return {"campaign": c, "deployment": "offline demo" if st.get("demo") else st.get("deployment"),
+                "settings": c.settings() if c else dict(C.DEFAULT_SETTINGS),
+                "prompt": c.system_prompt() if c else C.PROMPT_SOURCE.read_text(encoding="utf-8")}
+
+    def bench_result(ctx: dict[str, Any]) -> tuple[Any, Any, bool]:
+        """(result, where it came from, whether it is for the deployment, settings and prompt in use now)."""
+        key = B.key_for(ctx["deployment"], ctx["settings"], ctx["prompt"]) if ctx["deployment"] else None
+        own = ctx["campaign"].benchmark() if ctx["campaign"] else None
+        if own is not None and (own.get("key") == key or key is None):
+            return own, "campaign", key is not None
+        shared = B.cached(key) if key else None
+        if shared is not None:
+            return shared, "deployment", True
+        return own, ("campaign" if own else None), False
+
+    @app.get("/api/benchmark")
+    def benchmark():
+        ctx = bench_context()
+        res, source, current = bench_result(ctx)
+        slim = None
+        if res is not None:
+            slim = {**res, "items": [{k: v for k, v in i.items() if k != "reply"} for i in res["items"]]}
+        return ok({"spec": B.spec(), "result": slim, "source": source, "current": current,
+                   "deployment": ctx["deployment"], "settings": ctx["settings"], "tasks": B.tasks()})
+
+    @app.post("/api/benchmark/run")
+    def benchmark_run():
+        ctx = bench_context()
+        if not ctx["deployment"]:
+            raise RuntimeError(llm_status().get("reason") or "The model is not set up.")
+        demo = app.config["DEMO"]
+
+        def _work(prog):
+            res = B.run(asker(), deployment=ctx["deployment"], system_prompt=ctx["prompt"], settings=ctx["settings"],
+                        demo=demo, progress=prog)
+            if ctx["campaign"] is not None:
+                res["campaign"] = ctx["campaign"].summary()["name"]
+                ctx["campaign"].save_benchmark(res, B.brief(res))
+            if not demo and res["summary"]["level"] != "failed":
+                B.save_cached(res)
+            return {"level": res["summary"]["level"], "label": res["summary"]["label"]}
+        return ok({"job": jobs.submit("Benchmarking the deployment", _work).as_dict()})
+
+    @app.get("/api/benchmark/item/<item_id>")
+    def benchmark_item(item_id):
+        res, _, _ = bench_result(bench_context())
+        return ok(B.item_view(res, item_id))
 
     # ── campaigns ───────────────────────────────────────────────────────
     @app.get("/api/campaigns")

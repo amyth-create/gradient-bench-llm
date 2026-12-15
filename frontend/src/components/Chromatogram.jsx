@@ -49,7 +49,7 @@ export function Legend({ reading }) {
  * its unresolved regions are shaded, so the analyst can see at a glance whether
  * the reading matches the trace. Drag across to zoom; double-click to reset.
  */
-export default function Chromatogram({ data, reading, height = 300, title }) {
+export default function Chromatogram({ data, reading, height = 300, title, truth }) {
   const wrapRef = useRef(null)
   const svgRef = useRef(null)
   const [w, setW] = useState(880)
@@ -155,6 +155,11 @@ export default function Chromatogram({ data, reading, height = 300, title }) {
             return <g key={`p${i}`}><line x1={X(p.time_min)} x2={X(p.time_min)} y1={Y(y) - 5} y2={Y(y) - 12} stroke={STATE[p.state]?.color} strokeWidth="1.2" />
               <Marker state={p.state} x={X(p.time_min)} y={Y(y) - 16} /><title>{`${g(p.time_min)} min, ${STATE[p.state]?.label}`}</title></g>
           })}
+          {/* the benchmark knows what is in the trace: every band a short tick under the axis, a peak of its own a long one */}
+          {(truth?.bands || []).filter((t) => t >= x0 && t <= x1).map((t, i) => (
+            <line key={`tb${i}`} x1={X(t)} x2={X(t)} y1={PAD.t + ih + 1} y2={PAD.t + ih + 4} stroke="var(--ink-faint)" strokeWidth="1.2" />))}
+          {(truth?.apexes || []).filter((t) => t >= x0 && t <= x1).map((t, i) => (
+            <line key={`ta${i}`} x1={X(t)} x2={X(t)} y1={PAD.t + ih + 1} y2={PAD.t + ih + 8} stroke="var(--accent)" strokeWidth="1.6"><title>{`a peak of its own at ${g(t, 3)} min`}</title></line>))}
           {drag && <rect x={X(Math.min(...drag))} y={PAD.t} width={Math.abs(X(drag[1]) - X(drag[0]))} height={ih} fill="var(--accent)" opacity=".12" />}
           {hover && !drag && <line x1={X(hover.t)} x2={X(hover.t)} y1={PAD.t} y2={PAD.t + ih} stroke="var(--accent)" strokeDasharray="3 3" />}
         </svg>
